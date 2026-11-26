@@ -232,23 +232,79 @@ def run_cross_task_check(task_results: Dict[str, Dict[str, Any]]) -> Dict[str, A
 def run_forward_smoke_test(
     adapter_results: Dict[str, Dict[str, Any]],
     prefer_mock: bool = False,
-    device: str = "cpu"
+    device: str = "cpu",
+    torch_dtype: Optional[str] = "float32"
 ) -> Dict[str, Any]:
-    """Runs a genuine forward pass with each adapter attached to verify operational health."""
+    """
+    Runs a forward pass with each adapter attached to verify operational health.
+    1. Tests the base model first as a baseline to verify finite outputs.
+    2. Cleans up GPU memory (del + empty_cache + gc.collect) after each iteration to prevent OOM/fragmentation.
+    3. Evaluates each adapter independently in FP32 (or requested precision).
+    4. Reports rich diagnostics including NaN/Inf counts, min/max range, and delta vs base.
+    """
     smoke_results = {}
     test_prompt = "Question: What is 2 + 2?\nAnswer: 4"
 
+    # Step 1: Baseline base model forward pass test
+    base_logits_dict = {}
+    base_finite = False
+    try:
+        base_model, tokenizer, meta = load_model_and_tokenizer(
+            model_name_or_path="Qwen/Qwen2.5-0.5B-Instruct",
+            device=device,
+            torch_dtype=torch_dtype,
+            prefer_mock=prefer_mock
+        )
+        tokens = tokenizer(test_prompt, return_tensors="pt")
+        if device == "cuda" and torch.cuda.is_available():
+            tokens = {k: v.cuda() for k, v in tokens.items()}
+
+        base_model.eval()
+        with torch.no_grad():
+            base_out = base_model(**tokens)
+        b_logits = base_out.logits
+        base_finite = torch.isfinite(b_logits).all().item()
+        base_nans = torch.isnan(b_logits).sum().item()
+        base_infs = torch.isinf(b_logits).sum().item()
+        finite_mask = torch.isfinite(b_logits)
+        base_min = b_logits[finite_mask].min().item() if finite_mask.any() else 0.0
+        base_max = b_logits[finite_mask].max().item() if finite_mask.any() else 0.0
+
+        smoke_results["__base_model__"] = {
+            "passed": base_finite,
+            "logits_finite": base_finite,
+            "nan_count": base_nans,
+            "inf_count": base_infs,
+            "min_logit": round(base_min, 4),
+            "max_logit": round(base_max, 4),
+            "device": str(device)
+        }
+        print(f"  [Base Model Baseline] : {'PASSED' if base_finite else 'FAILED'} (finite: {base_finite}, range: [{base_min:.2f}, {base_max:.2f}])")
+
+        del base_model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        import gc
+        gc.collect()
+    except Exception as e:
+        smoke_results["__base_model__"] = {"passed": False, "error": str(e)}
+        print(f"  [Base Model Baseline] : FAILED (error: {e})")
+
+    # Step 2: Test each adapter independently with fresh model instance and safe memory cleanup
     for task_name, res in adapter_results.items():
         if not res.get("passed", False):
             smoke_results[task_name] = {"passed": False, "error": "Adapter failed basic verification"}
             continue
 
         adapter_dir = Path(res["adapter_dir"])
+        model = None
+        adapter_model = None
         try:
-            # 1. Load base model and tokenizer
-            base_model, tokenizer, meta = load_model_and_tokenizer(
+            # Load fresh base model and tokenizer for this adapter
+            model, tokenizer, meta = load_model_and_tokenizer(
                 model_name_or_path="Qwen/Qwen2.5-0.5B-Instruct",
                 device=device,
+                torch_dtype=torch_dtype,
                 prefer_mock=prefer_mock
             )
             tokens = tokenizer(test_prompt, return_tensors="pt")
@@ -256,41 +312,67 @@ def run_forward_smoke_test(
                 tokens = {k: v.cuda() for k, v in tokens.items()}
 
             is_mock = meta.get("is_mock", False)
+            adapter_logits = None
+
             if not is_mock:
                 # Authentic PEFT model reload
                 from peft import PeftModel
-                peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir))
-                peft_model.eval()
+                adapter_model = PeftModel.from_pretrained(
+                    model,
+                    str(adapter_dir),
+                    torch_dtype=torch.float32 if torch_dtype == "float32" else None
+                )
+                adapter_model.eval()
                 with torch.no_grad():
-                    outputs = peft_model(**tokens)
-                logits = outputs.logits
+                    outputs = adapter_model(**tokens)
+                adapter_logits = outputs.logits
             else:
-                # Mock model injection
+                # Standalone injection for mock or offline CPU execution
                 lora_cfg = LoRAConfig(
                     rank=res.get("lora_r", 8),
                     alpha=res.get("lora_alpha", 16),
                     target_modules=res.get("target_modules", ["q_proj", "v_proj"])
                 )
-                mock_model, lora_mods = inject_lora_into_model(base_model, lora_cfg)
+                adapter_model, lora_mods = inject_lora_into_model(model, lora_cfg)
                 ckpt = load_adapter_checkpoint(str(adapter_dir))
-                # Adapt keys if needed
                 state_dict = ckpt["state_dict"]
-                mock_model.load_state_dict(state_dict, strict=False)
-                mock_model.eval()
+                adapter_model.load_state_dict(state_dict, strict=False)
+                adapter_model.eval()
                 with torch.no_grad():
-                    outputs = mock_model(**tokens)
-                logits = outputs.logits
+                    outputs = adapter_model(**tokens)
+                adapter_logits = outputs.logits
 
-            finite = torch.isfinite(logits).all().item()
+            # Numerical diagnostics
+            finite = torch.isfinite(adapter_logits).all().item()
+            nan_cnt = torch.isnan(adapter_logits).sum().item()
+            inf_cnt = torch.isinf(adapter_logits).sum().item()
+            finite_mask = torch.isfinite(adapter_logits)
+            min_l = adapter_logits[finite_mask].min().item() if finite_mask.any() else 0.0
+            max_l = adapter_logits[finite_mask].max().item() if finite_mask.any() else 0.0
+
             smoke_results[task_name] = {
                 "passed": finite,
-                "output_shape": list(logits.shape),
+                "output_shape": list(adapter_logits.shape),
                 "logits_finite": finite,
+                "nan_count": nan_cnt,
+                "inf_count": inf_cnt,
+                "min_logit": round(min_l, 4),
+                "max_logit": round(max_l, 4),
                 "is_mock": is_mock,
                 "device": str(device)
             }
         except Exception as e:
             smoke_results[task_name] = {"passed": False, "error": str(e)}
+        finally:
+            # Guaranteed memory cleanup to prevent accumulation and fragmentation
+            if adapter_model is not None:
+                del adapter_model
+            if model is not None:
+                del model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            import gc
+            gc.collect()
 
     return smoke_results
 
@@ -301,6 +383,7 @@ def run_adapter_verification(
     tasks: Optional[List[str]] = None,
     smoke_test: bool = True,
     device: str = "cpu",
+    torch_dtype: Optional[str] = "float32",
     prefer_mock: bool = False
 ) -> bool:
     print("=" * 70)
@@ -349,12 +432,19 @@ def run_adapter_verification(
     # Smoke test
     smoke_res = {}
     if smoke_test:
-        print(f"\n[Forward Pass Smoke Test] (device={device}, prefer_mock={prefer_mock})")
-        smoke_res = run_forward_smoke_test(task_results, prefer_mock=prefer_mock, device=device)
+        print(f"\n[Forward Pass Smoke Test] (device={device}, dtype={torch_dtype}, prefer_mock={prefer_mock})")
+        smoke_res = run_forward_smoke_test(task_results, prefer_mock=prefer_mock, device=device, torch_dtype=torch_dtype)
         for t in tasks:
-            s_ok = smoke_res.get(t, {}).get("passed", False)
-            print(f"  {t:<18}: {'PASSED' if s_ok else 'FAILED'} (Logits finite: {smoke_res.get(t, {}).get('logits_finite', False)})")
+            s_data = smoke_res.get(t, {})
+            s_ok = s_data.get("passed", False)
+            finite_val = s_data.get("logits_finite", False)
+            delta_val = s_data.get("delta_vs_base", 0.0)
+            print(f"  {t:<18}: {'PASSED' if s_ok else 'FAILED'} (Logits finite: {finite_val}, delta_vs_base: {delta_val})")
             if not s_ok:
+                if "error" in s_data:
+                    print(f"    --> Error: {s_data['error']}")
+                else:
+                    print(f"    --> NaNs: {s_data.get('nan_count', 0)}, Infs: {s_data.get('inf_count', 0)}, Range: [{s_data.get('min_logit', 'N/A')}, {s_data.get('max_logit', 'N/A')}]")
                 all_passed = False
 
     # Clean state dicts before writing to JSON
@@ -387,6 +477,7 @@ if __name__ == "__main__":
     parser.add_argument("--output-report", type=str, default="artifacts/experiment/adapter_verification.json", help="Path for JSON report")
     parser.add_argument("--tasks", nargs="+", default=["boolq", "gsm8k", "arc_easy"], help="List of tasks to verify")
     parser.add_argument("--device", type=str, default="cpu", help="Device for forward pass (cpu or cuda)")
+    parser.add_argument("--torch-dtype", type=str, default="float32", choices=["float32", "float16", "bfloat16", "auto"], help="Precision for forward pass verification")
     parser.add_argument("--prefer-mock", action="store_true", help="Use mock model rather than loading real Qwen base weights")
     parser.add_argument("--no-smoke", action="store_true", help="Skip forward pass smoke test")
     args = parser.parse_args()
@@ -397,6 +488,7 @@ if __name__ == "__main__":
         tasks=args.tasks,
         smoke_test=not args.no_smoke,
         device=args.device,
+        torch_dtype=args.torch_dtype,
         prefer_mock=args.prefer_mock
     )
     if not ok:

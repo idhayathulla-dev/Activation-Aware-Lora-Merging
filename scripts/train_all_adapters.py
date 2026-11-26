@@ -171,7 +171,9 @@ def train_all(
     full_verif_passed = run_adapter_verification(
         adapters_base_dir="artifacts/adapters",
         tasks=tasks,
-        device=device or "cpu"
+        device=device or "cpu",
+        torch_dtype="float32",
+        prefer_mock=allow_synthetic
     )
     if not full_verif_passed:
         print("[ERROR] Joint multi-adapter verification failed!")

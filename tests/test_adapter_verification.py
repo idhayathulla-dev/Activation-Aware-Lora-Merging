@@ -105,3 +105,32 @@ def test_cross_task_catches_duplicated_adapters(tmp_path):
 
     divergence = run_cross_task_check(task_res)
     assert divergence["all_distinct"] is False
+
+
+def test_forward_smoke_test_baseline_and_adapters(mock_adapters_dir):
+    """Verify that run_forward_smoke_test audits base model and adapters with finite logits in FP32."""
+    from scripts.verify_adapters import run_forward_smoke_test
+
+    task_res = {}
+    for t in ["boolq", "gsm8k", "arc_easy"]:
+        task_res[t] = verify_single_adapter(mock_adapters_dir / t, t)
+
+    smoke = run_forward_smoke_test(
+        task_res,
+        prefer_mock=True,
+        device="cpu",
+        torch_dtype="float32"
+    )
+
+    assert "__base_model__" in smoke
+    assert smoke["__base_model__"]["passed"] is True
+    assert smoke["__base_model__"]["logits_finite"] is True
+    assert smoke["__base_model__"]["nan_count"] == 0
+    assert smoke["__base_model__"]["inf_count"] == 0
+
+    for t in ["boolq", "gsm8k", "arc_easy"]:
+        assert t in smoke
+        assert smoke[t]["passed"] is True
+        assert smoke[t]["logits_finite"] is True
+        assert smoke[t]["nan_count"] == 0
+        assert smoke[t]["inf_count"] == 0

@@ -30,6 +30,8 @@ wheels/
 *.pth
 
 # Large outputs and caches
+artifacts/adapters/
+artifacts/experiment/
 results/raw/*
 !results/raw/.gitkeep
 results/figures/*
