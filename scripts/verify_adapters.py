@@ -22,7 +22,7 @@ repo_root = Path(__file__).resolve().parent.parent
 if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 
-from src.training.checkpoint_manager import load_adapter_checkpoint
+from src.training.checkpoint_manager import load_adapter_checkpoint, load_adapter_weights_into_model
 from src.model_loader import load_model_and_tokenizer
 from src.training.lora_trainer import StandaloneLoRALinear, inject_lora_into_model
 from src.training.training_config import LoRAConfig
@@ -246,7 +246,7 @@ def run_forward_smoke_test(
     test_prompt = "Question: What is 2 + 2?\nAnswer: 4"
 
     # Step 1: Baseline base model forward pass test
-    base_logits_dict = {}
+    base_logits = None
     base_finite = False
     try:
         base_model, tokenizer, meta = load_model_and_tokenizer(
@@ -262,7 +262,8 @@ def run_forward_smoke_test(
         base_model.eval()
         with torch.no_grad():
             base_out = base_model(**tokens)
-        b_logits = base_out.logits
+        b_logits = base_out.logits.detach().float().cpu()
+        base_logits = b_logits
         base_finite = torch.isfinite(b_logits).all().item()
         base_nans = torch.isnan(b_logits).sum().item()
         base_infs = torch.isinf(b_logits).sum().item()
@@ -299,6 +300,7 @@ def run_forward_smoke_test(
         adapter_dir = Path(res["adapter_dir"])
         model = None
         adapter_model = None
+        lora_diag = {}
         try:
             # Load fresh base model and tokenizer for this adapter
             model, tokenizer, meta = load_model_and_tokenizer(
@@ -323,37 +325,38 @@ def run_forward_smoke_test(
                         str(adapter_dir),
                         torch_dtype=torch.float32 if torch_dtype == "float32" else None
                     )
+                    if hasattr(adapter_model, "set_adapter"):
+                        adapter_model.set_adapter("default")
+                    if hasattr(adapter_model, "enable_adapters"):
+                        adapter_model.enable_adapters()
+
+                    abs_sum = float(sum(p.abs().sum().item() for n, p in adapter_model.named_parameters() if "lora_" in n))
+                    lora_diag = {
+                        "is_peft": True,
+                        "injected_modules_count": sum(1 for n, _ in adapter_model.named_modules() if "lora_A" in n),
+                        "loaded_tensors_count": sum(1 for n, _ in adapter_model.named_parameters() if "lora_" in n),
+                        "abs_weight_sum": abs_sum
+                    }
                     adapter_model.eval()
                     with torch.no_grad():
                         outputs = adapter_model(**tokens)
                     adapter_logits = outputs.logits
                 except Exception as peft_err:
-                    # In case of environment-specific PEFT auxiliary check failure (e.g. incompatible pre-installed torchao)
-                    print(f"    [Warning] PeftModel load failed ({peft_err}). Falling back to StandaloneLoRALinear forward verification.")
-                    lora_cfg = LoRAConfig(
-                        rank=res.get("lora_r", 8),
-                        alpha=res.get("lora_alpha", 16),
-                        target_modules=res.get("target_modules", ["q_proj", "v_proj"])
-                    )
-                    adapter_model, lora_mods = inject_lora_into_model(model, lora_cfg)
-                    ckpt = load_adapter_checkpoint(str(adapter_dir))
-                    state_dict = ckpt["state_dict"]
-                    adapter_model.load_state_dict(state_dict, strict=False)
-                    adapter_model.eval()
-                    with torch.no_grad():
-                        outputs = adapter_model(**tokens)
-                    adapter_logits = outputs.logits
-            else:
-                # Standalone injection for mock or offline CPU execution
+                    print(f"    [Warning] PeftModel load failed ({peft_err}). Falling back to StandaloneLoRALinear.")
+                    adapter_model = None
+
+            if adapter_model is None:
+                # StandaloneLoRALinear injection (for mock, offline, or fallback)
                 lora_cfg = LoRAConfig(
                     rank=res.get("lora_r", 8),
                     alpha=res.get("lora_alpha", 16),
                     target_modules=res.get("target_modules", ["q_proj", "v_proj"])
                 )
-                adapter_model, lora_mods = inject_lora_into_model(model, lora_cfg)
+                adapter_model, lora_mods = inject_lora_into_model(model, lora_cfg, force_standalone=True)
                 ckpt = load_adapter_checkpoint(str(adapter_dir))
                 state_dict = ckpt["state_dict"]
-                adapter_model.load_state_dict(state_dict, strict=False)
+                lora_diag = load_adapter_weights_into_model(adapter_model, state_dict, lora_mods)
+
                 adapter_model.eval()
                 with torch.no_grad():
                     outputs = adapter_model(**tokens)
@@ -367,14 +370,35 @@ def run_forward_smoke_test(
             min_l = adapter_logits[finite_mask].min().item() if finite_mask.any() else 0.0
             max_l = adapter_logits[finite_mask].max().item() if finite_mask.any() else 0.0
 
+            # Divergence vs base model baseline
+            delta_vs_base = 0.0
+            mean_delta_vs_base = 0.0
+            if base_logits is not None:
+                diff_tensor = (adapter_logits.detach().float().cpu() - base_logits).abs()
+                delta_vs_base = diff_tensor.max().item()
+                mean_delta_vs_base = diff_tensor.mean().item()
+
+            passed = finite and (delta_vs_base > 1e-5)
+            err_msg = None
+            if not finite:
+                err_msg = "Non-finite logits detected"
+            elif delta_vs_base <= 1e-5:
+                err_msg = f"Zero logit divergence from base model (delta_vs_base={delta_vs_base:.6f}) despite non-zero weights!"
+
             smoke_results[task_name] = {
-                "passed": finite,
+                "passed": passed,
+                "error": err_msg,
                 "output_shape": list(adapter_logits.shape),
                 "logits_finite": finite,
                 "nan_count": nan_cnt,
                 "inf_count": inf_cnt,
                 "min_logit": round(min_l, 4),
                 "max_logit": round(max_l, 4),
+                "delta_vs_base": round(delta_vs_base, 6),
+                "mean_delta_vs_base": round(mean_delta_vs_base, 6),
+                "injected_modules_count": lora_diag.get("injected_modules_count", 0),
+                "loaded_tensors_count": lora_diag.get("loaded_tensors_count", 0),
+                "abs_weight_sum": round(lora_diag.get("abs_weight_sum", 0.0), 4),
                 "is_mock": is_mock,
                 "device": str(device)
             }
@@ -456,7 +480,11 @@ def run_adapter_verification(
             s_ok = s_data.get("passed", False)
             finite_val = s_data.get("logits_finite", False)
             delta_val = s_data.get("delta_vs_base", 0.0)
-            print(f"  {t:<18}: {'PASSED' if s_ok else 'FAILED'} (Logits finite: {finite_val}, delta_vs_base: {delta_val})")
+            mean_delta_val = s_data.get("mean_delta_vs_base", 0.0)
+            abs_sum = s_data.get("abs_weight_sum", 0.0)
+            mods_cnt = s_data.get("injected_modules_count", 0)
+            tens_cnt = s_data.get("loaded_tensors_count", 0)
+            print(f"  {t:<18}: {'PASSED' if s_ok else 'FAILED'} (finite: {finite_val}, delta_vs_base: {delta_val:.6f}, mean_delta: {mean_delta_val:.6f}, abs_sum: {abs_sum:.2f}, modules: {mods_cnt}, tensors: {tens_cnt})")
             if not s_ok:
                 if "error" in s_data:
                     print(f"    --> Error: {s_data['error']}")
