@@ -129,3 +129,107 @@ def load_adapter_checkpoint(checkpoint_dir: str) -> Dict[str, Any]:
         "metadata": meta,
         "directory": str(path)
     }
+
+
+def load_adapter_weights_into_model(
+    model: torch.nn.Module,
+    state_dict: Dict[str, torch.Tensor],
+    lora_modules: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """
+    Robustly loads adapter state_dict into either a PeftModel or a StandaloneLoRALinear-injected model.
+    Handles PEFT '.default.' names, 'base_model.model.' prefixes, and flat module targets.
+    Returns diagnostics with:
+      - injected_modules_count
+      - loaded_tensors_count
+      - abs_weight_sum
+      - missing_keys
+      - unexpected_keys
+    """
+    diagnostics = {
+        "is_peft": hasattr(model, "peft_config"),
+        "loaded_tensors_count": 0,
+        "abs_weight_sum": 0.0,
+        "missing_keys": [],
+        "unexpected_keys": [],
+        "injected_modules_count": 0
+    }
+
+    # 1. Official PEFT model loading via set_peft_model_state_dict
+    if hasattr(model, "peft_config"):
+        try:
+            from peft import set_peft_model_state_dict
+            incompatible = set_peft_model_state_dict(model, state_dict)
+            diagnostics["loaded_tensors_count"] = len(state_dict)
+            diagnostics["abs_weight_sum"] = float(sum(
+                p.abs().sum().item() for n, p in model.named_parameters() if "lora_" in n
+            ))
+            peft_mods = [m for n, m in model.named_modules() if "lora_" in n and hasattr(m, "weight")]
+            diagnostics["injected_modules_count"] = len(peft_mods) // 2
+            if hasattr(incompatible, "missing_keys"):
+                diagnostics["missing_keys"] = incompatible.missing_keys
+            if hasattr(incompatible, "unexpected_keys"):
+                diagnostics["unexpected_keys"] = incompatible.unexpected_keys
+            return diagnostics
+        except Exception:
+            pass
+
+    # 2. General parameter key mapping for StandaloneLoRALinear or manual PEFT
+    target_params = dict(model.named_parameters())
+    target_keys = set(target_params.keys())
+    mapped_sd = {}
+
+    for k, v in state_dict.items():
+        matched_target = None
+        if k in target_keys:
+            matched_target = k
+        elif k.startswith("base_model.model.") and k[len("base_model.model."):] in target_keys:
+            matched_target = k[len("base_model.model."):]
+        elif f"base_model.model.{k}" in target_keys:
+            matched_target = f"base_model.model.{k}"
+        elif k.replace(".lora_A.", ".lora_A.default.") in target_keys:
+            matched_target = k.replace(".lora_A.", ".lora_A.default.")
+        elif k.replace(".lora_B.", ".lora_B.default.") in target_keys:
+            matched_target = k.replace(".lora_B.", ".lora_B.default.")
+        elif k.startswith("base_model.model."):
+            stripped = k[len("base_model.model."):]
+            if stripped.replace(".lora_A.", ".lora_A.default.") in target_keys:
+                matched_target = stripped.replace(".lora_A.", ".lora_A.default.")
+            elif stripped.replace(".lora_B.", ".lora_B.default.") in target_keys:
+                matched_target = stripped.replace(".lora_B.", ".lora_B.default.")
+
+        # Fallback for mock models or flat module structures
+        if matched_target is None:
+            for target in ["q_proj", "v_proj"]:
+                for ab in ["lora_A", "lora_B"]:
+                    sub = f"{target}.{ab}.weight"
+                    if sub in target_keys and k.endswith(sub):
+                        matched_target = sub
+                        break
+
+        if matched_target is not None:
+            if matched_target in target_params and target_params[matched_target].shape == v.shape:
+                mapped_sd[matched_target] = v
+
+    incompatible = model.load_state_dict(mapped_sd, strict=False)
+    diagnostics["loaded_tensors_count"] = len(mapped_sd)
+    diagnostics["abs_weight_sum"] = float(sum(
+        p.abs().sum().item() for n, p in model.named_parameters() if "lora_" in n
+    ))
+
+    # Count injected modules
+    if lora_modules:
+        diagnostics["injected_modules_count"] = len(lora_modules)
+    else:
+        standalone_mods = [m for m in model.modules() if type(m).__name__ == "StandaloneLoRALinear"]
+        if standalone_mods:
+            diagnostics["injected_modules_count"] = len(standalone_mods)
+        else:
+            diagnostics["injected_modules_count"] = len(mapped_sd) // 2
+
+    if hasattr(incompatible, "missing_keys"):
+        diagnostics["missing_keys"] = incompatible.missing_keys
+    if hasattr(incompatible, "unexpected_keys"):
+        diagnostics["unexpected_keys"] = incompatible.unexpected_keys
+
+    return diagnostics

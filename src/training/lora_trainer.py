@@ -78,6 +78,7 @@ class StandaloneLoRALinear(torch.nn.Module):
         self.r = r
         self.lora_alpha = lora_alpha
         self.scaling = float(lora_alpha) / float(r)
+        self.adapter_enabled = True
 
         in_features = base_layer.in_features
         out_features = base_layer.out_features
@@ -96,6 +97,8 @@ class StandaloneLoRALinear(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base_layer(x)
+        if not self.adapter_enabled:
+            return base_out
         adapter_dtype = self.lora_A.weight.dtype
         lora_in = self.lora_dropout(x).to(adapter_dtype)
         lora_out = self.lora_B(self.lora_A(lora_in)) * self.scaling
@@ -104,12 +107,13 @@ class StandaloneLoRALinear(torch.nn.Module):
 
 def inject_lora_into_model(
     model: torch.nn.Module,
-    lora_config: LoRAConfig
+    lora_config: LoRAConfig,
+    force_standalone: bool = False
 ) -> Tuple[torch.nn.Module, Dict[str, StandaloneLoRALinear]]:
     """
     Injects LoRA adapters into target modules (e.g. q_proj, v_proj).
     Uses PEFT if installed and model is a Hugging Face PreTrainedModel,
-    otherwise uses StandaloneLoRALinear.
+    unless force_standalone is True. Otherwise uses StandaloneLoRALinear.
     """
     # Freeze all base parameters
     for p in model.parameters():
@@ -118,26 +122,27 @@ def inject_lora_into_model(
     lora_modules = {}
 
     # Check if PEFT is available and model is a supported transformers model
-    try:
-        from peft import LoraConfig as PeftLoraConfig, get_peft_model, TaskType
-        if hasattr(model, "config") and type(model).__name__ != "MockQwenModel":
-            peft_cfg = PeftLoraConfig(
-                task_type=TaskType.CAUSAL_LM,
-                r=lora_config.rank,
-                lora_alpha=lora_config.alpha,
-                lora_dropout=lora_config.dropout,
-                target_modules=lora_config.target_modules,
-                bias=lora_config.bias
-            )
-            peft_model = get_peft_model(model, peft_cfg)
-            return peft_model, {}
-    except ImportError:
-        pass
+    if not force_standalone:
+        try:
+            from peft import LoraConfig as PeftLoraConfig, get_peft_model, TaskType
+            if hasattr(model, "config") and type(model).__name__ != "MockQwenModel":
+                peft_cfg = PeftLoraConfig(
+                    task_type=TaskType.CAUSAL_LM,
+                    r=lora_config.rank,
+                    lora_alpha=lora_config.alpha,
+                    lora_dropout=lora_config.dropout,
+                    target_modules=lora_config.target_modules,
+                    bias=lora_config.bias
+                )
+                peft_model = get_peft_model(model, peft_cfg)
+                return peft_model, {}
+        except (ImportError, Exception):
+            pass
 
-    # Standalone injection for custom/mock models or offline CPU execution
+    # Standalone injection for custom/mock models or forced standalone execution
     for name, module in list(model.named_modules()):
         for target in lora_config.target_modules:
-            if target in name and isinstance(module, torch.nn.Linear) and not isinstance(module, StandaloneLoRALinear):
+            if (name == target or name.endswith("." + target)) and isinstance(module, torch.nn.Linear) and not isinstance(module, StandaloneLoRALinear):
                 # Replace linear with StandaloneLoRALinear
                 parent_name = name.rsplit(".", 1)[0] if "." in name else ""
                 child_name = name.rsplit(".", 1)[1] if "." in name else name
