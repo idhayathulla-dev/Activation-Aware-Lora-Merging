@@ -41,7 +41,8 @@ print("GPU Hardware:", torch.cuda.get_device_name(0))
 !git clone https://github.com/idhayathulla-dev/Activation-Aware-Lora-Merging.git
 %cd Activation-Aware-Lora-Merging
 
-# 4. Install compatible dependencies (without breaking Colab's CUDA PyTorch)
+# 4. Install compatible dependencies (and remove Colab's unused incompatible torchao)
+!pip uninstall -y torchao
 !pip install -q transformers peft datasets accelerate safetensors pyyaml pytest scipy psutil
 ```
 
