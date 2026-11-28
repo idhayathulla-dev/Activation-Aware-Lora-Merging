@@ -1,0 +1,61 @@
+{
+  "model_variant": "base",
+  "task_name": "arc_easy",
+  "model_metadata": {
+    "model_variant": "base",
+    "is_mock": true
+  },
+  "metrics": {
+    "accuracy": 0.0,
+    "total": 5,
+    "correct": 0,
+    "extraction_rate": 0.0
+  },
+  "predictions": [
+    {
+      "example_id": "arc_synth_0000",
+      "prompt": "Question: Which process describes science phenomenon 0?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "C",
+      "raw_generated_text": "token_29968 token_109632 token_24675 token_141457 token_49208 token_49183 token_138190 token_36511 token_47775 token_108545 token_118095 token_151526 token_141980 token_37906 token_101486 token_148408 token_121179 token_37217 token_27999 token_19543 token_95955 token_17937 token_35248 token_51081 token_54643 token_29139 token_9802 token_114608 token_37482 token_61437 token_79401 token_126754",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0001",
+      "prompt": "Question: Which process describes science phenomenon 1?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "D",
+      "raw_generated_text": "token_29968 token_109632 token_24675 token_141457 token_49208 token_49183 token_138190 token_36511 token_47775 token_108545 token_118095 token_151526 token_141980 token_37906 token_101486 token_148408 token_121179 token_37217 token_27999 token_19543 token_95955 token_17937 token_35248 token_51081 token_54643 token_29139 token_9802 token_114608 token_37482 token_61437 token_79401 token_126754",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0002",
+      "prompt": "Question: Which process describes science phenomenon 2?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "A",
+      "raw_generated_text": "token_29968 token_109632 token_24675 token_141457 token_49208 token_49183 token_138190 token_36511 token_47775 token_108545 token_118095 token_151526 token_141980 token_37906 token_101486 token_148408 token_121179 token_37217 token_27999 token_19543 token_95955 token_17937 token_35248 token_51081 token_54643 token_29139 token_9802 token_114608 token_37482 token_61437 token_79401 token_126754",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0003",
+      "prompt": "Question: Which process describes science phenomenon 3?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "C",
+      "raw_generated_text": "token_29968 token_109632 token_24675 token_141457 token_49208 token_49183 token_138190 token_36511 token_47775 token_108545 token_118095 token_151526 token_141980 token_37906 token_101486 token_148408 token_121179 token_37217 token_27999 token_19543 token_95955 token_17937 token_35248 token_51081 token_54643 token_29139 token_9802 token_114608 token_37482 token_61437 token_79401 token_126754",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0004",
+      "prompt": "Question: Which process describes science phenomenon 4?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "C",
+      "raw_generated_text": "token_29968 token_109632 token_24675 token_141457 token_49208 token_49183 token_138190 token_36511 token_47775 token_108545 token_118095 token_151526 token_141980 token_37906 token_101486 token_148408 token_121179 token_37217 token_27999 token_19543 token_95955 token_17937 token_35248 token_51081 token_54643 token_29139 token_9802 token_114608 token_37482 token_61437 token_79401 token_126754",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    }
+  ]
+}

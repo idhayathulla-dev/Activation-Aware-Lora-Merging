@@ -1,0 +1,81 @@
+{
+  "model_variant": "arc_easy",
+  "task_name": "boolq",
+  "model_metadata": {
+    "model_variant": "arc_easy",
+    "adapter_dir": "activation-aware-lora-merging\\artifacts\\adapters\\arc_easy",
+    "is_mock": true,
+    "diagnostics": {
+      "is_peft": false,
+      "loaded_tensors_count": 4,
+      "abs_weight_sum": 274.45579171180725,
+      "missing_keys": [
+        "embed_tokens.weight",
+        "q_proj.base_layer.weight",
+        "q_proj.base_layer.bias",
+        "k_proj.weight",
+        "k_proj.bias",
+        "v_proj.base_layer.weight",
+        "v_proj.base_layer.bias",
+        "o_proj.weight",
+        "lm_head.weight"
+      ],
+      "unexpected_keys": [],
+      "injected_modules_count": 2,
+      "loader": "standalone_injected"
+    }
+  },
+  "metrics": {
+    "accuracy": 0.0,
+    "total": 5,
+    "correct": 0,
+    "extraction_rate": 0.0
+  },
+  "predictions": [
+    {
+      "example_id": "boolq_synth_0000",
+      "prompt": "Passage: A leap year contains 366 days instead of the usual 365 days in the Gregorian calendar.\nQuestion: Is fact 0 related to passage 3?\nAnswer with yes or no:\n",
+      "ground_truth": "False",
+      "raw_generated_text": "token_87258 token_64886 token_51795 token_107714 token_112978 token_86448 token_9713 token_111875 token_66213 token_88639 token_42400 token_5451 token_86977 token_115115 token_142507 token_5052",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "boolq_synth_0001",
+      "prompt": "Passage: Water boils at 100 degrees Celsius at standard atmospheric pressure at sea level.\nQuestion: Is fact 1 related to passage 2?\nAnswer with yes or no:\n",
+      "ground_truth": "True",
+      "raw_generated_text": "token_87258 token_64886 token_51795 token_107714 token_112978 token_86448 token_9713 token_111875 token_66213 token_88639 token_42400 token_5451 token_86977 token_115115 token_142507 token_5052",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "boolq_synth_0002",
+      "prompt": "Passage: The human heart has four chambers: two atria and two ventricles that pump blood.\nQuestion: Is fact 2 related to passage 4?\nAnswer with yes or no:\n",
+      "ground_truth": "False",
+      "raw_generated_text": "token_87258 token_64886 token_51795 token_107714 token_112978 token_86448 token_9713 token_111875 token_66213 token_88639 token_42400 token_5451 token_86977 token_115115 token_142507 token_5052",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "boolq_synth_0003",
+      "prompt": "Passage: The Earth revolves around the Sun in an elliptical orbit taking approximately 365 days.\nQuestion: Is fact 3 related to passage 1?\nAnswer with yes or no:\n",
+      "ground_truth": "False",
+      "raw_generated_text": "token_87258 token_64886 token_51795 token_107714 token_112978 token_86448 token_9713 token_111875 token_66213 token_88639 token_42400 token_5451 token_86977 token_115115 token_142507 token_5052",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "boolq_synth_0004",
+      "prompt": "Passage: Water boils at 100 degrees Celsius at standard atmospheric pressure at sea level.\nQuestion: Is fact 4 related to passage 2?\nAnswer with yes or no:\n",
+      "ground_truth": "False",
+      "raw_generated_text": "token_87258 token_64886 token_51795 token_107714 token_112978 token_86448 token_9713 token_111875 token_66213 token_88639 token_42400 token_5451 token_86977 token_115115 token_142507 token_5052",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    }
+  ]
+}

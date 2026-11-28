@@ -1,0 +1,81 @@
+{
+  "model_variant": "gsm8k",
+  "task_name": "arc_easy",
+  "model_metadata": {
+    "model_variant": "gsm8k",
+    "adapter_dir": "activation-aware-lora-merging\\artifacts\\adapters\\gsm8k",
+    "is_mock": true,
+    "diagnostics": {
+      "is_peft": false,
+      "loaded_tensors_count": 4,
+      "abs_weight_sum": 316.3442735671997,
+      "missing_keys": [
+        "embed_tokens.weight",
+        "q_proj.base_layer.weight",
+        "q_proj.base_layer.bias",
+        "k_proj.weight",
+        "k_proj.bias",
+        "v_proj.base_layer.weight",
+        "v_proj.base_layer.bias",
+        "o_proj.weight",
+        "lm_head.weight"
+      ],
+      "unexpected_keys": [],
+      "injected_modules_count": 2,
+      "loader": "standalone_injected"
+    }
+  },
+  "metrics": {
+    "accuracy": 0.0,
+    "total": 5,
+    "correct": 0,
+    "extraction_rate": 0.0
+  },
+  "predictions": [
+    {
+      "example_id": "arc_synth_0000",
+      "prompt": "Question: Which process describes science phenomenon 0?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "C",
+      "raw_generated_text": "token_75447 token_35036 token_422 token_127290 token_82650 token_96636 token_29997 token_96171 token_83357 token_88180 token_151237 token_146410 token_136750 token_57464 token_115027 token_133349 token_31969 token_109156 token_1478 token_68859 token_110405 token_109854 token_81111 token_36734 token_57468 token_38700 token_99931 token_121198 token_90484 token_13437 token_63006 token_52141",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0001",
+      "prompt": "Question: Which process describes science phenomenon 1?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "D",
+      "raw_generated_text": "token_75447 token_35036 token_422 token_127290 token_82650 token_96636 token_29997 token_96171 token_83357 token_88180 token_151237 token_146410 token_136750 token_57464 token_115027 token_133349 token_31969 token_109156 token_1478 token_68859 token_110405 token_109854 token_81111 token_36734 token_57468 token_38700 token_99931 token_121198 token_90484 token_13437 token_63006 token_52141",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0002",
+      "prompt": "Question: Which process describes science phenomenon 2?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "A",
+      "raw_generated_text": "token_75447 token_35036 token_422 token_127290 token_82650 token_96636 token_29997 token_96171 token_83357 token_88180 token_151237 token_146410 token_136750 token_57464 token_115027 token_133349 token_31969 token_109156 token_1478 token_68859 token_110405 token_109854 token_81111 token_36734 token_57468 token_38700 token_99931 token_121198 token_90484 token_13437 token_63006 token_52141",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0003",
+      "prompt": "Question: Which process describes science phenomenon 3?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "C",
+      "raw_generated_text": "token_75447 token_35036 token_422 token_127290 token_82650 token_96636 token_29997 token_96171 token_83357 token_88180 token_151237 token_146410 token_136750 token_57464 token_115027 token_133349 token_31969 token_109156 token_1478 token_68859 token_110405 token_109854 token_81111 token_36734 token_57468 token_38700 token_99931 token_121198 token_90484 token_13437 token_63006 token_52141",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    },
+    {
+      "example_id": "arc_synth_0004",
+      "prompt": "Question: Which process describes science phenomenon 4?\nChoices:\n(A) Evaporation\n(B) Condensation\n(C) Precipitation\n(D) Sublimation\nAnswer:\n",
+      "ground_truth": "C",
+      "raw_generated_text": "token_75447 token_35036 token_422 token_127290 token_82650 token_96636 token_29997 token_96171 token_83357 token_88180 token_151237 token_146410 token_136750 token_57464 token_115027 token_133349 token_31969 token_109156 token_1478 token_68859 token_110405 token_109854 token_81111 token_36734 token_57468 token_38700 token_99931 token_121198 token_90484 token_13437 token_63006 token_52141",
+      "extracted_prediction": null,
+      "is_extracted": false,
+      "is_correct": false
+    }
+  ]
+}
