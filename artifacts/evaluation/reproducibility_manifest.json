@@ -1,0 +1,77 @@
+{
+  "experiment_name": "cross_task_evaluation",
+  "base_model": {
+    "name": "Qwen/Qwen2.5-0.5B-Instruct",
+    "revision": "main",
+    "torch_dtype": "float32"
+  },
+  "models_evaluated": [
+    "base",
+    "boolq",
+    "gsm8k",
+    "arc_easy"
+  ],
+  "tasks_evaluated": [
+    "boolq",
+    "gsm8k",
+    "arc_easy"
+  ],
+  "generation_parameters": {
+    "do_sample": false,
+    "temperature": 0.0,
+    "max_new_tokens": {
+      "boolq": 16,
+      "gsm8k": 256,
+      "arc_easy": 32,
+      "ai2_arc": 32
+    },
+    "decoding_strategy": "greedy"
+  },
+  "task_provenance": {
+    "boolq": {
+      "dataset_name": "google/boolq",
+      "dataset_revision": "synthetic_dev_generator",
+      "eval_split_size": 200,
+      "content_fingerprint": "4eb790f26858a67241243f9c02b35c22dc82090a77f181875cba8a96e5ef794d"
+    },
+    "gsm8k": {
+      "dataset_name": "openai/gsm8k",
+      "dataset_revision": "synthetic_dev_generator",
+      "eval_split_size": 200,
+      "content_fingerprint": "9f1747c6c57dd725a128ef0bc85494ba0aa7afe664422d7f4224c07f65b21741"
+    },
+    "arc_easy": {
+      "dataset_name": "allenai/ai2_arc",
+      "dataset_revision": "synthetic_dev_generator",
+      "eval_split_size": 200,
+      "content_fingerprint": "06e7674d5d94675ec32097ca2b0f2918caa4994935e9d3ff71caacd56b911289"
+    }
+  },
+  "evaluation_matrix": {
+    "base": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    },
+    "boolq": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    },
+    "gsm8k": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    },
+    "arc_easy": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    }
+  },
+  "artifacts_saved": {
+    "matrix_json": "activation-aware-lora-merging\\artifacts\\evaluation\\cross_task_matrix.json",
+    "matrix_markdown": "activation-aware-lora-merging\\artifacts\\evaluation\\cross_task_matrix.md",
+    "predictions_directory": "activation-aware-lora-merging\\artifacts\\evaluation\\predictions"
+  }
+}

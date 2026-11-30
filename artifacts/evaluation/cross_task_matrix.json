@@ -1,0 +1,150 @@
+{
+  "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "evaluation_matrix": {
+    "base": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    },
+    "boolq": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    },
+    "gsm8k": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    },
+    "arc_easy": {
+      "boolq": 0.0,
+      "gsm8k": 0.0,
+      "arc_easy": 0.0
+    }
+  },
+  "detailed_metrics": {
+    "base": {
+      "boolq": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 22.32
+      },
+      "gsm8k": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 1.0,
+        "runtime_seconds": 497.49
+      },
+      "arc_easy": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 38.74
+      }
+    },
+    "boolq": {
+      "boolq": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 19.16
+      },
+      "gsm8k": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 1.0,
+        "runtime_seconds": 489.44
+      },
+      "arc_easy": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 36.1
+      }
+    },
+    "gsm8k": {
+      "boolq": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 18.29
+      },
+      "gsm8k": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 1.0,
+        "runtime_seconds": 490.25
+      },
+      "arc_easy": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 35.79
+      }
+    },
+    "arc_easy": {
+      "boolq": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 17.83
+      },
+      "gsm8k": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 1.0,
+        "runtime_seconds": 491.42
+      },
+      "arc_easy": {
+        "accuracy": 0.0,
+        "total": 5,
+        "correct": 0,
+        "extraction_rate": 0.0,
+        "runtime_seconds": 39.66
+      }
+    }
+  },
+  "task_metadata": {
+    "boolq": {
+      "dataset_name": "google/boolq",
+      "dataset_revision": "synthetic_dev_generator",
+      "eval_split_size": 200,
+      "content_fingerprint": "4eb790f26858a67241243f9c02b35c22dc82090a77f181875cba8a96e5ef794d"
+    },
+    "gsm8k": {
+      "dataset_name": "openai/gsm8k",
+      "dataset_revision": "synthetic_dev_generator",
+      "eval_split_size": 200,
+      "content_fingerprint": "9f1747c6c57dd725a128ef0bc85494ba0aa7afe664422d7f4224c07f65b21741"
+    },
+    "arc_easy": {
+      "dataset_name": "allenai/ai2_arc",
+      "dataset_revision": "synthetic_dev_generator",
+      "eval_split_size": 200,
+      "content_fingerprint": "06e7674d5d94675ec32097ca2b0f2918caa4994935e9d3ff71caacd56b911289"
+    }
+  },
+  "generation_config": {
+    "do_sample": false,
+    "temperature": 0.0,
+    "task_max_new_tokens": {
+      "boolq": 16,
+      "gsm8k": 256,
+      "arc_easy": 32,
+      "ai2_arc": 32
+    }
+  },
+  "evaluation_timestamp": 1795854710.6975703
+}
