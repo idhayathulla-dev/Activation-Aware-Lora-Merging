@@ -26,9 +26,13 @@ from src.evaluation.evaluator import (
     ModelEvaluator,
     run_cross_task_evaluation,
     load_evaluation_model,
-    generate_greedy
+    generate_greedy,
+    validate_prediction_file,
+    atomic_write_json,
+    build_evaluation_config
 )
 from src.model_loader import load_model_and_tokenizer
+from src.training.checkpoint_manager import save_adapter_checkpoint
 
 
 # ==============================================================================
@@ -230,3 +234,249 @@ def test_evaluation_determinism():
 
     assert res1["predictions"][0]["raw_generated_text"] == res2["predictions"][0]["raw_generated_text"]
     assert res1["predictions"][0]["is_correct"] == res2["predictions"][0]["is_correct"]
+
+
+# ==============================================================================
+# 5. Resumable Evaluation, Atomic Writes, Progress & Validation Tests
+# ==============================================================================
+
+def _create_mock_adapter(adapter_dir: Path, task_name: str):
+    """Creates a minimal valid mock adapter directory for testing."""
+    torch.manual_seed(42)
+    sd = {
+        "base_model.model.q_proj.lora_A.weight": torch.randn(8, 896) * 0.05,
+        "base_model.model.q_proj.lora_B.weight": torch.randn(896, 8) * 0.05,
+        "base_model.model.v_proj.lora_A.weight": torch.randn(8, 896) * 0.05,
+        "base_model.model.v_proj.lora_B.weight": torch.randn(128, 8) * 0.05,
+    }
+    cfg = {"rank": 8, "alpha": 16, "target_modules": ["q_proj", "v_proj"]}
+    save_adapter_checkpoint(
+        output_dir=str(adapter_dir / task_name),
+        adapter_state_dict=sd,
+        lora_config=cfg,
+        base_model_name="Qwen/Qwen2.5-0.5B-Instruct",
+        training_metadata={"task_name": task_name},
+        training_log={},
+        validation_metrics={}
+    )
+
+
+def test_atomic_write_json_replaces_atomically_without_leftovers(tmp_path):
+    """Verify atomic_write_json writes valid JSON and leaves no temporary files."""
+    target = tmp_path / "nested" / "test_file.json"
+    atomic_write_json(target, {"key": "initial", "count": 1})
+    assert target.exists()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"key": "initial", "count": 1}
+
+    atomic_write_json(target, {"key": "updated", "count": 2})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"key": "updated", "count": 2}
+    leftovers = [p for p in target.parent.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == []
+
+
+def test_validate_prediction_file_rejects_corrupted_json(tmp_path):
+    """Verify corrupted JSON prediction file is rejected."""
+    pred_file = tmp_path / "base_boolq_predictions.json"
+    pred_file.write_text("{corrupted json: [", encoding="utf-8")
+    cfg = build_evaluation_config("Qwen/Qwen2.5-0.5B-Instruct", "main", "float32", "development", True, 2)
+
+    ok, data, reason = validate_prediction_file(
+        pred_file, "base", "boolq", 2, "fp_123", cfg
+    )
+    assert ok is False
+    assert data is None
+    assert "Corrupted" in reason
+
+
+def test_validate_prediction_file_rejects_incorrect_count(tmp_path):
+    """Verify prediction file with wrong prediction count is rejected."""
+    pred_file = tmp_path / "base_boolq_predictions.json"
+    cfg = build_evaluation_config("Qwen/Qwen2.5-0.5B-Instruct", "main", "float32", "development", True, 5)
+    atomic_write_json(pred_file, {
+        "model_variant": "base",
+        "task_name": "boolq",
+        "dataset_fingerprint": "fp_123",
+        "evaluation_config": cfg,
+        "model_metadata": {"model_variant": "base", "is_mock": True},
+        "metrics": {"accuracy": 0.5, "total": 2, "correct": 1, "extraction_rate": 1.0},
+        "predictions": [
+            {"example_id": "1", "is_correct": True},
+            {"example_id": "2", "is_correct": False},
+        ]
+    })
+
+    ok, _, reason = validate_prediction_file(
+        pred_file, "base", "boolq", 5, "fp_123", cfg
+    )
+    assert ok is False
+    assert "count mismatch" in reason.lower()
+
+
+def test_validate_prediction_file_rejects_mismatched_fingerprint(tmp_path):
+    """Verify prediction file with mismatched dataset fingerprint is rejected."""
+    pred_file = tmp_path / "base_boolq_predictions.json"
+    cfg = build_evaluation_config("Qwen/Qwen2.5-0.5B-Instruct", "main", "float32", "development", True, 2)
+    atomic_write_json(pred_file, {
+        "model_variant": "base",
+        "task_name": "boolq",
+        "dataset_fingerprint": "old_fingerprint_abc",
+        "evaluation_config": cfg,
+        "model_metadata": {"model_variant": "base", "is_mock": True},
+        "metrics": {"accuracy": 0.5, "total": 2, "correct": 1, "extraction_rate": 1.0},
+        "predictions": [
+            {"example_id": "1", "is_correct": True},
+            {"example_id": "2", "is_correct": False},
+        ]
+    })
+
+    ok, _, reason = validate_prediction_file(
+        pred_file, "base", "boolq", 2, "new_fingerprint_xyz", cfg
+    )
+    assert ok is False
+    assert "fingerprint mismatch" in reason.lower()
+
+
+def test_resume_skips_completed_base_and_resumes_interrupted_adapter(tmp_path, monkeypatch):
+    """
+    Verify:
+    1. Completed BASE tasks are skipped without re-running or modifying BASE prediction files.
+    2. Progress is saved immediately after each completed task.
+    3. Resuming after an interrupted adapter evaluation finishes remaining tasks and writes final report.
+    4. Final report is NOT written if an evaluation is interrupted mid-run.
+    """
+    adapters_dir = tmp_path / "adapters"
+    _create_mock_adapter(adapters_dir, "boolq")
+    out_dir = tmp_path / "eval_out"
+
+    # Simulate an interrupted run during boolq adapter on arc_easy
+    from src.evaluation import evaluator as eval_mod
+    original_eval_task = eval_mod.ModelEvaluator.evaluate_task
+    call_log = []
+
+    def interrupting_eval_task(self, task_name, examples, max_samples=None, batch_size=1):
+        call_log.append((task_name,))
+        # Interrupt on the 4th call (base: boolq, arc_easy -> 2 calls; boolq adapter: boolq -> 3rd; arc_easy -> 4th)
+        if len(call_log) == 4:
+            raise KeyboardInterrupt("Simulated Colab timeout")
+        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size)
+
+    monkeypatch.setattr(eval_mod.ModelEvaluator, "evaluate_task", interrupting_eval_task)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_cross_task_evaluation(
+            models=["base", "boolq"],
+            tasks=["boolq", "arc_easy"],
+            adapters_dir=str(adapters_dir),
+            output_dir=str(out_dir),
+            device="cpu",
+            torch_dtype="float32",
+            prefer_mock=True,
+            mode="development",
+            allow_synthetic=True,
+            require_real_huggingface_data=False,
+            limit=2,
+            resume=False
+        )
+
+    # Final report MUST NOT exist after interruption
+    assert not (out_dir / "cross_task_matrix.json").exists()
+    assert not (out_dir / "cross_task_matrix.md").exists()
+
+    # progress.json MUST exist with the 3 completed tasks
+    progress_file = out_dir / "progress.json"
+    assert progress_file.exists()
+    prog = json.loads(progress_file.read_text(encoding="utf-8"))
+    assert set(prog["tasks"].keys()) == {"base__boolq", "base__arc_easy", "boolq__boolq"}
+
+    # Record exact content of BASE prediction files to verify they are NOT modified on resume
+    base_boolq_file = out_dir / "predictions" / "base_boolq_predictions.json"
+    base_arc_file = out_dir / "predictions" / "base_arc_easy_predictions.json"
+    orig_base_boolq_bytes = base_boolq_file.read_bytes()
+    orig_base_arc_bytes = base_arc_file.read_bytes()
+
+    # Restore normal evaluate_task and track which tasks actually execute on --resume
+    resumed_calls = []
+
+    def tracking_eval_task(self, task_name, examples, max_samples=None, batch_size=1):
+        resumed_calls.append(task_name)
+        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size)
+
+    monkeypatch.setattr(eval_mod.ModelEvaluator, "evaluate_task", tracking_eval_task)
+
+    report = run_cross_task_evaluation(
+        models=["base", "boolq"],
+        tasks=["boolq", "arc_easy"],
+        adapters_dir=str(adapters_dir),
+        output_dir=str(out_dir),
+        device="cpu",
+        torch_dtype="float32",
+        prefer_mock=True,
+        mode="development",
+        allow_synthetic=True,
+        require_real_huggingface_data=False,
+        limit=2,
+        resume=True
+    )
+
+    # Only the 1 missing task (boolq adapter on arc_easy) should have been executed!
+    assert resumed_calls == ["arc_easy"]
+
+    # BASE prediction files must remain byte-for-byte unchanged
+    assert base_boolq_file.read_bytes() == orig_base_boolq_bytes
+    assert base_arc_file.read_bytes() == orig_base_arc_bytes
+
+    # Final reports must now exist with all 4 combinations
+    assert (out_dir / "cross_task_matrix.json").exists()
+    assert (out_dir / "cross_task_matrix.md").exists()
+    assert (out_dir / "reproducibility_manifest.json").exists()
+    assert "boolq" in report["evaluation_matrix"]["base"]
+    assert "arc_easy" in report["evaluation_matrix"]["base"]
+    assert "boolq" in report["evaluation_matrix"]["boolq"]
+    assert "arc_easy" in report["evaluation_matrix"]["boolq"]
+
+
+def test_without_resume_reruns_all_combinations(tmp_path, monkeypatch):
+    """Verify that without --resume, existing behavior re-runs all combinations."""
+    out_dir = tmp_path / "eval_no_resume"
+
+    run_cross_task_evaluation(
+        models=["base"],
+        tasks=["boolq"],
+        adapters_dir=str(tmp_path / "adapters"),
+        output_dir=str(out_dir),
+        device="cpu",
+        torch_dtype="float32",
+        prefer_mock=True,
+        mode="development",
+        allow_synthetic=True,
+        require_real_huggingface_data=False,
+        limit=2,
+        resume=False
+    )
+
+    from src.evaluation import evaluator as eval_mod
+    original_eval_task = eval_mod.ModelEvaluator.evaluate_task
+    calls = []
+
+    def tracking_eval_task(self, task_name, examples, max_samples=None, batch_size=1):
+        calls.append(task_name)
+        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size)
+
+    monkeypatch.setattr(eval_mod.ModelEvaluator, "evaluate_task", tracking_eval_task)
+
+    run_cross_task_evaluation(
+        models=["base"],
+        tasks=["boolq"],
+        adapters_dir=str(tmp_path / "adapters"),
+        output_dir=str(out_dir),
+        device="cpu",
+        torch_dtype="float32",
+        prefer_mock=True,
+        mode="development",
+        allow_synthetic=True,
+        require_real_huggingface_data=False,
+        limit=2,
+        resume=False
+    )
+
+    assert calls == ["boolq"]

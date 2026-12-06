@@ -100,6 +100,11 @@ def parse_args():
         default=None,
         help="Optional path to experiment configuration YAML."
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume interrupted evaluation by validating and skipping completed model-task pairs."
+    )
     return parser.parse_args()
 
 
@@ -109,6 +114,7 @@ def main():
     mode = args.mode
     allow_synthetic = args.allow_synthetic
     base_model = args.base_model
+    base_model_revision = "main"
     require_real = True
 
     if args.config and Path(args.config).exists():
@@ -118,8 +124,11 @@ def main():
         mode = exp_cfg.get("mode", mode)
         allow_synthetic = exp_cfg.get("allow_synthetic", allow_synthetic)
         require_real = exp_cfg.get("require_real_huggingface_data", True)
-        if "base_model" in cfg and "name_or_path" in cfg["base_model"]:
-            base_model = cfg["base_model"]["name_or_path"]
+        if "base_model" in cfg:
+            if "name_or_path" in cfg["base_model"]:
+                base_model = cfg["base_model"]["name_or_path"]
+            if "revision" in cfg["base_model"]:
+                base_model_revision = cfg["base_model"]["revision"]
 
     report = run_cross_task_evaluation(
         models=args.models,
@@ -133,7 +142,9 @@ def main():
         mode=mode,
         allow_synthetic=allow_synthetic,
         require_real_huggingface_data=require_real,
-        limit=args.limit
+        limit=args.limit,
+        resume=args.resume,
+        base_model_revision=base_model_revision
     )
 
     print("Cross-task evaluation completed successfully.")
