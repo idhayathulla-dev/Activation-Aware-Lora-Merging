@@ -11,7 +11,10 @@ from src.evaluation.answer_extractors import (
 from src.evaluation.evaluator import (
     ModelEvaluator,
     run_cross_task_evaluation,
-    load_evaluation_model
+    load_evaluation_model,
+    validate_prediction_file,
+    atomic_write_json,
+    atomic_write_text
 )
 
 __all__ = [
@@ -23,5 +26,8 @@ __all__ = [
     "normalize_numeric_string",
     "ModelEvaluator",
     "run_cross_task_evaluation",
-    "load_evaluation_model"
+    "load_evaluation_model",
+    "validate_prediction_file",
+    "atomic_write_json",
+    "atomic_write_text"
 ]

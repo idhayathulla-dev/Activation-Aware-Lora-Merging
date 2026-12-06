@@ -9,7 +9,9 @@ cross-task evaluation matrices (JSON and Markdown), and provenance manifests.
 import gc
 import json
 import os
+import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -34,6 +36,156 @@ TASK_MAX_NEW_TOKENS = {
     "arc_easy": 32,
     "ai2_arc": 32
 }
+
+
+def atomic_write_text(target_path: Union[str, Path], content: str) -> None:
+    """Writes text to a temporary file in the same directory and atomically replaces target_path."""
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_json(target_path: Union[str, Path], data: Any, indent: int = 2) -> None:
+    """Serializes JSON and writes atomically via temp file + os.replace."""
+    serialized = json.dumps(data, indent=indent)
+    atomic_write_text(target_path, serialized)
+
+
+def build_evaluation_config(
+    base_model_name: str,
+    base_model_revision: str,
+    torch_dtype: Optional[str],
+    mode: str,
+    prefer_mock: bool,
+    limit: Optional[int]
+) -> Dict[str, Any]:
+    """Constructs canonical evaluation configuration metadata for compatibility checks."""
+    return {
+        "base_model": base_model_name,
+        "base_model_revision": base_model_revision,
+        "torch_dtype": torch_dtype,
+        "mode": mode,
+        "prefer_mock": bool(prefer_mock),
+        "limit": limit,
+        "do_sample": False,
+        "temperature": 0.0,
+        "max_new_tokens": dict(TASK_MAX_NEW_TOKENS)
+    }
+
+
+def validate_prediction_file(
+    pred_file: Path,
+    model_name: str,
+    task_name: str,
+    expected_count: int,
+    expected_fingerprint: str,
+    expected_eval_config: Dict[str, Any],
+    progress_entry: Optional[Dict[str, Any]] = None
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """
+    Validates an existing prediction JSON file before allowing resume skip.
+
+    Checks:
+      1. Valid JSON structure with required top-level keys and prediction list
+      2. Correct model_variant and task_name
+      3. Exact prediction count matching expected_count and metrics.total
+      4. Matching dataset_fingerprint (when present in file or progress_entry)
+      5. Compatible model_metadata.is_mock and evaluation_config
+    """
+    if not pred_file.exists():
+        return False, None, "Prediction file does not exist"
+
+    try:
+        with open(pred_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        return False, None, f"Corrupted or unreadable JSON: {e}"
+
+    if not isinstance(data, dict):
+        return False, None, "Prediction JSON root is not an object"
+
+    required_keys = {"model_variant", "task_name", "model_metadata", "metrics", "predictions"}
+    missing = required_keys - set(data.keys())
+    if missing:
+        return False, None, f"Missing required keys: {sorted(missing)}"
+
+    if data.get("model_variant") != model_name:
+        return False, None, f"Model variant mismatch: expected '{model_name}', got '{data.get('model_variant')}'"
+
+    if data.get("task_name") != task_name:
+        return False, None, f"Task name mismatch: expected '{task_name}', got '{data.get('task_name')}'"
+
+    metrics = data.get("metrics")
+    predictions = data.get("predictions")
+    if not isinstance(metrics, dict) or not isinstance(predictions, list):
+        return False, None, "Invalid 'metrics' or 'predictions' field types"
+
+    for req_metric in ("accuracy", "total", "correct", "extraction_rate"):
+        if req_metric not in metrics:
+            return False, None, f"Missing metric '{req_metric}' in metrics"
+
+    if len(predictions) != expected_count:
+        return False, None, f"Prediction count mismatch: expected {expected_count}, got {len(predictions)}"
+
+    if metrics.get("total") != expected_count:
+        return False, None, f"metrics.total mismatch: expected {expected_count}, got {metrics.get('total')}"
+
+    for idx, item in enumerate(predictions):
+        if not isinstance(item, dict) or "example_id" not in item or "is_correct" not in item:
+            return False, None, f"Invalid prediction record at index {idx}"
+
+    # Check mock/real consistency
+    model_meta = data.get("model_metadata", {})
+    if not isinstance(model_meta, dict):
+        return False, None, "Invalid 'model_metadata' type"
+    file_is_mock = bool(model_meta.get("is_mock", False))
+    expected_is_mock = bool(expected_eval_config.get("prefer_mock", False))
+    if file_is_mock != expected_is_mock:
+        return False, None, f"Model mock mode mismatch: expected is_mock={expected_is_mock}, got {file_is_mock}"
+
+    # Check dataset fingerprint if recorded in prediction file or progress entry
+    file_fp = data.get("dataset_fingerprint")
+    if file_fp is not None and file_fp != expected_fingerprint:
+        return False, None, f"Dataset fingerprint mismatch in prediction file: expected '{expected_fingerprint}', got '{file_fp}'"
+
+    if progress_entry is not None:
+        prog_fp = progress_entry.get("dataset_fingerprint")
+        if prog_fp is not None and prog_fp != expected_fingerprint:
+            return False, None, f"Dataset fingerprint mismatch in progress.json: expected '{expected_fingerprint}', got '{prog_fp}'"
+
+    # Check evaluation config compatibility if recorded
+    recorded_cfg = data.get("evaluation_config") or (progress_entry.get("evaluation_config") if progress_entry else None)
+    if isinstance(recorded_cfg, dict):
+        for key in ("base_model", "torch_dtype", "mode", "limit", "do_sample", "temperature"):
+            if key in recorded_cfg and recorded_cfg.get(key) != expected_eval_config.get(key):
+                return False, None, f"Evaluation config mismatch on '{key}': expected {expected_eval_config.get(key)!r}, got {recorded_cfg.get(key)!r}"
+        rec_tokens = recorded_cfg.get("max_new_tokens")
+        if isinstance(rec_tokens, dict):
+            if rec_tokens.get(task_name) != TASK_MAX_NEW_TOKENS.get(task_name):
+                return False, None, f"max_new_tokens mismatch for '{task_name}'"
+
+    return True, data, "Valid"
 
 
 def generate_greedy(
@@ -255,6 +407,63 @@ class ModelEvaluator:
         }
 
 
+def _load_progress_manifest(
+    progress_file: Path,
+    base_model_name: str,
+    eval_config: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Loads existing progress.json if valid, otherwise returns a fresh manifest structure."""
+    if progress_file.exists():
+        try:
+            with open(progress_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("tasks"), dict):
+                return data
+        except Exception as e:
+            print(f"  [Warning] Could not read existing progress.json ({e}); starting fresh progress tracking.")
+    return {
+        "experiment_name": "cross_task_evaluation",
+        "base_model": base_model_name,
+        "evaluation_config": eval_config,
+        "tasks": {}
+    }
+
+
+def _record_progress_entry(
+    progress_data: Dict[str, Any],
+    progress_file: Path,
+    model_name: str,
+    task_name: str,
+    prediction_count: int,
+    accuracy: float,
+    extraction_rate: float,
+    runtime_seconds: float,
+    dataset_fingerprint: str,
+    base_model_name: str,
+    base_model_revision: str,
+    eval_config: Dict[str, Any]
+) -> None:
+    """Updates progress.json atomically after a completed or validated model-task evaluation."""
+    key = f"{model_name}__{task_name}"
+    progress_data["base_model"] = base_model_name
+    progress_data["evaluation_config"] = eval_config
+    progress_data.setdefault("tasks", {})[key] = {
+        "model_variant": model_name,
+        "task_name": task_name,
+        "status": "completed",
+        "prediction_count": prediction_count,
+        "accuracy": accuracy,
+        "extraction_rate": extraction_rate,
+        "runtime_seconds": runtime_seconds,
+        "dataset_fingerprint": dataset_fingerprint,
+        "base_model": base_model_name,
+        "base_model_revision": base_model_revision,
+        "evaluation_config": eval_config,
+        "completed_at": datetime.now(timezone.utc).isoformat()
+    }
+    atomic_write_json(progress_file, progress_data)
+
+
 def run_cross_task_evaluation(
     models: List[str] = ["base", "boolq", "gsm8k", "arc_easy"],
     tasks: List[str] = ["boolq", "gsm8k", "arc_easy"],
@@ -267,15 +476,28 @@ def run_cross_task_evaluation(
     mode: str = "final",
     allow_synthetic: bool = False,
     require_real_huggingface_data: bool = True,
-    limit: Optional[int] = None
+    limit: Optional[int] = None,
+    resume: bool = False,
+    base_model_revision: str = "main"
 ) -> Dict[str, Any]:
     """
     Executes cross-task evaluation of every model variant across every benchmark task.
+    Supports task-level resume (--resume), atomic artifact writes, and progress tracking.
     Saves predictions, evaluation matrix JSON, Markdown summary table, and reproducibility manifest.
     """
     out_path = Path(output_dir)
     pred_path = out_path / "predictions"
     pred_path.mkdir(parents=True, exist_ok=True)
+    progress_file = out_path / "progress.json"
+
+    eval_config = build_evaluation_config(
+        base_model_name=base_model_name,
+        base_model_revision=base_model_revision,
+        torch_dtype=torch_dtype,
+        mode=mode,
+        prefer_mock=prefer_mock,
+        limit=limit
+    )
 
     print("=" * 70)
     print(" CROSS-TASK BENCHMARK EVALUATION PIPELINE ")
@@ -286,6 +508,7 @@ def run_cross_task_evaluation(
     print(f"Torch Precision    : {torch_dtype}")
     print(f"Sample Limit       : {limit if limit is not None else 'Full evaluation split'}")
     print(f"Execution Mode     : {mode}")
+    print(f"Resume Mode        : {resume}")
 
     # 1. Load evaluation splits for all tasks up front
     eval_datasets: Dict[str, List[Dict[str, Any]]] = {}
@@ -312,6 +535,17 @@ def run_cross_task_evaluation(
         }
         print(f"  Loaded {len(eval_examples)} evaluation examples (SHA-256: {task_metadata[t]['content_fingerprint'][:16]}...)")
 
+    # Initialize or load progress.json
+    if resume:
+        progress_data = _load_progress_manifest(progress_file, base_model_name, eval_config)
+    else:
+        progress_data = {
+            "experiment_name": "cross_task_evaluation",
+            "base_model": base_model_name,
+            "evaluation_config": eval_config,
+            "tasks": {}
+        }
+
     # 2. Iterate through each model variant
     evaluation_matrix: Dict[str, Dict[str, float]] = {m: {} for m in models}
     detailed_metrics: Dict[str, Dict[str, Any]] = {m: {} for m in models}
@@ -321,7 +555,74 @@ def run_cross_task_evaluation(
         print(f"EVALUATING MODEL VARIANT: {model_name.upper()}")
         print("-" * 70)
 
-        # Load fresh model instance
+        # First check which tasks can be skipped if resume=True
+        tasks_to_run: List[str] = []
+        for task_name in tasks:
+            task_examples = eval_datasets[task_name]
+            expected_count = min(len(task_examples), limit) if limit is not None else len(task_examples)
+            expected_fp = task_metadata[task_name]["content_fingerprint"]
+            pred_file = pred_path / f"{model_name}_{task_name}_predictions.json"
+            prog_entry = progress_data.get("tasks", {}).get(f"{model_name}__{task_name}")
+
+            if resume:
+                is_valid, existing_data, reason = validate_prediction_file(
+                    pred_file=pred_file,
+                    model_name=model_name,
+                    task_name=task_name,
+                    expected_count=expected_count,
+                    expected_fingerprint=expected_fp,
+                    expected_eval_config=eval_config,
+                    progress_entry=prog_entry
+                )
+                if is_valid and existing_data is not None:
+                    m_info = existing_data["metrics"]
+                    acc = float(m_info["accuracy"])
+                    ext_rate = float(m_info["extraction_rate"])
+                    runtime_sec = float(
+                        m_info.get(
+                            "runtime_seconds",
+                            prog_entry.get("runtime_seconds", 0.0) if prog_entry else 0.0
+                        )
+                    )
+                    evaluation_matrix[model_name][task_name] = acc
+                    detailed_metrics[model_name][task_name] = {
+                        "accuracy": acc,
+                        "total": int(m_info["total"]),
+                        "correct": int(m_info["correct"]),
+                        "extraction_rate": ext_rate,
+                        "runtime_seconds": runtime_sec,
+                        "resumed_from_existing": True
+                    }
+                    print(
+                        f"  --> [RESUME SKIP] [{task_name.upper()}]: Valid existing predictions "
+                        f"({m_info['correct']}/{m_info['total']}, Acc: {acc:.4f})"
+                    )
+                    if prog_entry is None:
+                        _record_progress_entry(
+                            progress_data=progress_data,
+                            progress_file=progress_file,
+                            model_name=model_name,
+                            task_name=task_name,
+                            prediction_count=int(m_info["total"]),
+                            accuracy=acc,
+                            extraction_rate=ext_rate,
+                            runtime_seconds=runtime_sec,
+                            dataset_fingerprint=expected_fp,
+                            base_model_name=base_model_name,
+                            base_model_revision=base_model_revision,
+                            eval_config=eval_config
+                        )
+                    continue
+                else:
+                    print(f"  --> [RESUME RE-RUN] [{task_name.upper()}]: {reason}")
+
+            tasks_to_run.append(task_name)
+
+        if not tasks_to_run:
+            print(f"  All tasks for '{model_name}' already completed and validated. Skipping model load.")
+            continue
+
+        # Load fresh model instance only when needed
         model, tokenizer, model_meta = load_evaluation_model(
             model_variant=model_name,
             base_model_name=base_model_name,
@@ -332,49 +633,83 @@ def run_cross_task_evaluation(
         )
         evaluator = ModelEvaluator(model=model, tokenizer=tokenizer, device=device)
 
-        for task_name in tasks:
-            task_examples = eval_datasets[task_name]
-            print(f"  --> Running on [{task_name.upper()}] ({min(len(task_examples), limit or len(task_examples))} examples)...")
+        try:
+            for task_name in tasks_to_run:
+                task_examples = eval_datasets[task_name]
+                expected_count = min(len(task_examples), limit) if limit is not None else len(task_examples)
+                expected_fp = task_metadata[task_name]["content_fingerprint"]
+                print(f"  --> Running on [{task_name.upper()}] ({expected_count} examples)...")
 
-            res = evaluator.evaluate_task(
-                task_name=task_name,
-                examples=task_examples,
-                max_samples=limit
-            )
+                res = evaluator.evaluate_task(
+                    task_name=task_name,
+                    examples=task_examples,
+                    max_samples=limit
+                )
 
-            acc = res["accuracy"]
-            evaluation_matrix[model_name][task_name] = acc
-            detailed_metrics[model_name][task_name] = {
-                "accuracy": acc,
-                "total": res["total_examples"],
-                "correct": res["correct_examples"],
-                "extraction_rate": res["extraction_rate"],
-                "runtime_seconds": res["runtime_seconds"]
-            }
-            print(f"      Accuracy: {acc:.4f} ({res['correct_examples']}/{res['total_examples']}) | Extracted: {res['extraction_rate']*100:.1f}%")
+                acc = res["accuracy"]
+                evaluation_matrix[model_name][task_name] = acc
+                detailed_metrics[model_name][task_name] = {
+                    "accuracy": acc,
+                    "total": res["total_examples"],
+                    "correct": res["correct_examples"],
+                    "extraction_rate": res["extraction_rate"],
+                    "runtime_seconds": res["runtime_seconds"]
+                }
+                print(f"      Accuracy: {acc:.4f} ({res['correct_examples']}/{res['total_examples']}) | Extracted: {res['extraction_rate']*100:.1f}%")
 
-            # Save per-example prediction artifacts
-            pred_file = pred_path / f"{model_name}_{task_name}_predictions.json"
-            with open(pred_file, "w", encoding="utf-8") as pf:
-                json.dump({
+                # Save per-example prediction artifacts atomically
+                pred_file = pred_path / f"{model_name}_{task_name}_predictions.json"
+                pred_payload = {
                     "model_variant": model_name,
                     "task_name": task_name,
+                    "dataset_fingerprint": expected_fp,
+                    "evaluation_config": eval_config,
                     "model_metadata": model_meta,
                     "metrics": {
                         "accuracy": acc,
                         "total": res["total_examples"],
                         "correct": res["correct_examples"],
-                        "extraction_rate": res["extraction_rate"]
+                        "extraction_rate": res["extraction_rate"],
+                        "runtime_seconds": res["runtime_seconds"]
                     },
                     "predictions": res["predictions"]
-                }, pf, indent=2)
+                }
+                atomic_write_json(pred_file, pred_payload)
 
-        # Memory cleanup between model variants
-        del evaluator
-        del model
-        if device == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        gc.collect()
+                # Update progress.json immediately after completed task
+                _record_progress_entry(
+                    progress_data=progress_data,
+                    progress_file=progress_file,
+                    model_name=model_name,
+                    task_name=task_name,
+                    prediction_count=res["total_examples"],
+                    accuracy=acc,
+                    extraction_rate=res["extraction_rate"],
+                    runtime_seconds=res["runtime_seconds"],
+                    dataset_fingerprint=expected_fp,
+                    base_model_name=base_model_name,
+                    base_model_revision=base_model_revision,
+                    eval_config=eval_config
+                )
+        finally:
+            # Memory cleanup between model variants
+            del evaluator
+            del model
+            if device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
+
+    # Verify all required combinations are completed before writing final reports
+    missing_combos = [
+        (m, t)
+        for m in models
+        for t in tasks
+        if t not in evaluation_matrix.get(m, {}) or t not in detailed_metrics.get(m, {})
+    ]
+    if missing_combos:
+        raise RuntimeError(
+            f"Cannot generate final cross-task report: incomplete combinations {missing_combos}"
+        )
 
     # 3. Generate Markdown Cross-Task Evaluation Table
     md_lines = [
@@ -404,8 +739,7 @@ def run_cross_task_evaluation(
 
     md_content = "\n".join(md_lines) + "\n"
     md_file = out_path / "cross_task_matrix.md"
-    with open(md_file, "w", encoding="utf-8") as f:
-        f.write(md_content)
+    atomic_write_text(md_file, md_content)
 
     # 4. Save JSON Matrix
     matrix_file = out_path / "cross_task_matrix.json"
@@ -421,8 +755,7 @@ def run_cross_task_evaluation(
         },
         "evaluation_timestamp": time.time()
     }
-    with open(matrix_file, "w", encoding="utf-8") as f:
-        json.dump(full_report, f, indent=2)
+    atomic_write_json(matrix_file, full_report)
 
     # 5. Save Reproducibility Manifest
     manifest_file = out_path / "reproducibility_manifest.json"
@@ -430,7 +763,7 @@ def run_cross_task_evaluation(
         "experiment_name": "cross_task_evaluation",
         "base_model": {
             "name": base_model_name,
-            "revision": "main",
+            "revision": base_model_revision,
             "torch_dtype": torch_dtype
         },
         "models_evaluated": models,
@@ -446,16 +779,17 @@ def run_cross_task_evaluation(
         "artifacts_saved": {
             "matrix_json": str(matrix_file),
             "matrix_markdown": str(md_file),
+            "progress_json": str(progress_file),
             "predictions_directory": str(pred_path)
         }
     }
-    with open(manifest_file, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+    atomic_write_json(manifest_file, manifest)
 
     print("\n" + "=" * 70)
     print("CROSS-TASK EVALUATION COMPLETE")
     print(f"Matrix JSON : {matrix_file}")
     print(f"Matrix MD   : {md_file}")
+    print(f"Progress    : {progress_file}")
     print(f"Manifest    : {manifest_file}")
     print("=" * 70)
     print("\n" + md_content)
