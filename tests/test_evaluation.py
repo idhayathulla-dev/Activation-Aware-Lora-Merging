@@ -28,8 +28,10 @@ from src.evaluation.evaluator import (
     load_evaluation_model,
     generate_greedy,
     validate_prediction_file,
+    validate_checkpoint_file,
     atomic_write_json,
-    build_evaluation_config
+    build_evaluation_config,
+    DEFAULT_CHECKPOINT_INTERVAL
 )
 from src.model_loader import load_model_and_tokenizer
 from src.training.checkpoint_manager import save_adapter_checkpoint
@@ -353,12 +355,12 @@ def test_resume_skips_completed_base_and_resumes_interrupted_adapter(tmp_path, m
     original_eval_task = eval_mod.ModelEvaluator.evaluate_task
     call_log = []
 
-    def interrupting_eval_task(self, task_name, examples, max_samples=None, batch_size=1):
+    def interrupting_eval_task(self, task_name, examples, max_samples=None, batch_size=1, **kwargs):
         call_log.append((task_name,))
         # Interrupt on the 4th call (base: boolq, arc_easy -> 2 calls; boolq adapter: boolq -> 3rd; arc_easy -> 4th)
         if len(call_log) == 4:
             raise KeyboardInterrupt("Simulated Colab timeout")
-        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size)
+        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size, **kwargs)
 
     monkeypatch.setattr(eval_mod.ModelEvaluator, "evaluate_task", interrupting_eval_task)
 
@@ -397,9 +399,9 @@ def test_resume_skips_completed_base_and_resumes_interrupted_adapter(tmp_path, m
     # Restore normal evaluate_task and track which tasks actually execute on --resume
     resumed_calls = []
 
-    def tracking_eval_task(self, task_name, examples, max_samples=None, batch_size=1):
+    def tracking_eval_task(self, task_name, examples, max_samples=None, batch_size=1, **kwargs):
         resumed_calls.append(task_name)
-        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size)
+        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size, **kwargs)
 
     monkeypatch.setattr(eval_mod.ModelEvaluator, "evaluate_task", tracking_eval_task)
 
@@ -458,9 +460,9 @@ def test_without_resume_reruns_all_combinations(tmp_path, monkeypatch):
     original_eval_task = eval_mod.ModelEvaluator.evaluate_task
     calls = []
 
-    def tracking_eval_task(self, task_name, examples, max_samples=None, batch_size=1):
+    def tracking_eval_task(self, task_name, examples, max_samples=None, batch_size=1, **kwargs):
         calls.append(task_name)
-        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size)
+        return original_eval_task(self, task_name, examples, max_samples=max_samples, batch_size=batch_size, **kwargs)
 
     monkeypatch.setattr(eval_mod.ModelEvaluator, "evaluate_task", tracking_eval_task)
 
@@ -480,3 +482,190 @@ def test_without_resume_reruns_all_combinations(tmp_path, monkeypatch):
     )
 
     assert calls == ["boolq"]
+
+
+# ==============================================================================
+# 6. Example-Level Checkpointing Tests
+# ==============================================================================
+
+def test_example_level_checkpoint_saves_every_50_examples(tmp_path, monkeypatch):
+    """Verify checkpoints are saved atomically every 50 examples and cleaned up on completion."""
+    assert DEFAULT_CHECKPOINT_INTERVAL == 50
+    from src.evaluation import evaluator as eval_mod
+
+    # Fast deterministic mock generate_greedy
+    def fast_generate_greedy(model, input_ids, attention_mask=None, max_new_tokens=32, pad_token_id=None, eos_token_id=None):
+        extra = torch.full((input_ids.shape[0], 1), 42, dtype=input_ids.dtype, device=input_ids.device)
+        return torch.cat([input_ids, extra], dim=-1)
+
+    monkeypatch.setattr(eval_mod, "generate_greedy", fast_generate_greedy)
+
+    out_dir = tmp_path / "ckpt_50_out"
+    saved_counts = []
+    orig_atomic_write = eval_mod.atomic_write_json
+
+    def spy_atomic_write(target_path, data, indent=2):
+        if str(target_path).endswith("_checkpoint.json"):
+            saved_counts.append(data["completed_count"])
+        return orig_atomic_write(target_path, data, indent=indent)
+
+    monkeypatch.setattr(eval_mod, "atomic_write_json", spy_atomic_write)
+
+    report = run_cross_task_evaluation(
+        models=["base"],
+        tasks=["boolq"],
+        adapters_dir=str(tmp_path / "adapters"),
+        output_dir=str(out_dir),
+        device="cpu",
+        torch_dtype="float32",
+        prefer_mock=True,
+        mode="development",
+        allow_synthetic=True,
+        require_real_huggingface_data=False,
+        limit=120,
+        resume=False
+    )
+
+    assert saved_counts == [50, 100]
+    assert report["detailed_metrics"]["base"]["boolq"]["total"] == 120
+
+    # Temporary checkpoint should be cleaned up once task completes
+    ckpt_file = out_dir / "checkpoints" / "base_boolq_checkpoint.json"
+    assert not ckpt_file.exists()
+
+    # progress.json should show completed with 120/120
+    prog = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
+    entry = prog["tasks"]["base__boolq"]
+    assert entry["status"] == "completed"
+    assert entry["completed_examples"] == 120
+    assert entry["total_examples"] == 120
+    assert entry["last_completed_index"] == 119
+
+
+def test_example_level_checkpoint_interruption_and_resume_correctness(tmp_path, monkeypatch):
+    """
+    Verify interruption at example 65 saves checkpoint at 50, and resuming evaluates only
+    remaining examples (50..119) while producing identical final predictions.
+    """
+    from src.evaluation import evaluator as eval_mod
+
+    generated_indices = []
+
+    def counting_generate_greedy(model, input_ids, attention_mask=None, max_new_tokens=32, pad_token_id=None, eos_token_id=None):
+        generated_indices.append(int(input_ids.sum().item()))
+        if len(generated_indices) == 65:
+            raise KeyboardInterrupt("Simulated interrupt at example 65")
+        extra = torch.full((input_ids.shape[0], 1), 42, dtype=input_ids.dtype, device=input_ids.device)
+        return torch.cat([input_ids, extra], dim=-1)
+
+    monkeypatch.setattr(eval_mod, "generate_greedy", counting_generate_greedy)
+
+    out_dir = tmp_path / "ckpt_resume_out"
+    with pytest.raises(KeyboardInterrupt):
+        run_cross_task_evaluation(
+            models=["base"],
+            tasks=["boolq"],
+            adapters_dir=str(tmp_path / "adapters"),
+            output_dir=str(out_dir),
+            device="cpu",
+            torch_dtype="float32",
+            prefer_mock=True,
+            mode="development",
+            allow_synthetic=True,
+            require_real_huggingface_data=False,
+            limit=120,
+            resume=False
+        )
+
+    # Verify checkpoint at 50 exists and progress.json reflects 50/120 in_progress
+    ckpt_file = out_dir / "checkpoints" / "base_boolq_checkpoint.json"
+    assert ckpt_file.exists()
+    ckpt_data = json.loads(ckpt_file.read_text(encoding="utf-8"))
+    assert ckpt_data["completed_count"] == 50
+    assert ckpt_data["last_completed_index"] == 49
+    assert len(ckpt_data["predictions"]) == 50
+
+    prog = json.loads((out_dir / "progress.json").read_text(encoding="utf-8"))
+    assert prog["tasks"]["base__boolq"]["status"] == "in_progress"
+    assert prog["tasks"]["base__boolq"]["completed_examples"] == 50
+    assert prog["tasks"]["base__boolq"]["last_completed_index"] == 49
+
+    # Resume and count how many examples are generated
+    resumed_gen_count = 0
+
+    def resumed_generate_greedy(model, input_ids, attention_mask=None, max_new_tokens=32, pad_token_id=None, eos_token_id=None):
+        nonlocal resumed_gen_count
+        resumed_gen_count += 1
+        extra = torch.full((input_ids.shape[0], 1), 42, dtype=input_ids.dtype, device=input_ids.device)
+        return torch.cat([input_ids, extra], dim=-1)
+
+    monkeypatch.setattr(eval_mod, "generate_greedy", resumed_generate_greedy)
+
+    report = run_cross_task_evaluation(
+        models=["base"],
+        tasks=["boolq"],
+        adapters_dir=str(tmp_path / "adapters"),
+        output_dir=str(out_dir),
+        device="cpu",
+        torch_dtype="float32",
+        prefer_mock=True,
+        mode="development",
+        allow_synthetic=True,
+        require_real_huggingface_data=False,
+        limit=120,
+        resume=True
+    )
+
+    # Should only evaluate the remaining 70 examples (120 - 50)
+    assert resumed_gen_count == 70
+    assert report["detailed_metrics"]["base"]["boolq"]["total"] == 120
+    pred_data = json.loads((out_dir / "predictions" / "base_boolq_predictions.json").read_text(encoding="utf-8"))
+    assert len(pred_data["predictions"]) == 120
+    assert not ckpt_file.exists()
+
+
+def test_validate_checkpoint_file_rejects_invalid_checkpoints(tmp_path):
+    """Verify validate_checkpoint_file rejects corrupted, mismatched, or inconsistent checkpoints."""
+    ckpt_file = tmp_path / "base_boolq_checkpoint.json"
+    cfg = build_evaluation_config("Qwen/Qwen2.5-0.5B-Instruct", "main", "float32", "development", True, 10)
+    eval_subset = [{"id": f"boolq_synth_{i:04d}"} for i in range(10)]
+    valid_preds = [{"example_id": f"boolq_synth_{i:04d}", "is_correct": True} for i in range(5)]
+
+    # 1. Corrupted JSON
+    ckpt_file.write_text("{bad json", encoding="utf-8")
+    ok, _, reason = validate_checkpoint_file(ckpt_file, "base", "boolq", 10, "fp_1", cfg, eval_subset)
+    assert ok is False and "Corrupted" in reason
+
+    # 2. Mismatched fingerprint
+    base_payload = {
+        "model_variant": "base",
+        "task_name": "boolq",
+        "dataset_fingerprint": "fp_wrong",
+        "evaluation_config": cfg,
+        "model_metadata": {"model_variant": "base", "is_mock": True},
+        "total_examples": 10,
+        "completed_count": 5,
+        "last_completed_index": 4,
+        "predictions": valid_preds
+    }
+    atomic_write_json(ckpt_file, base_payload)
+    ok, _, reason = validate_checkpoint_file(ckpt_file, "base", "boolq", 10, "fp_1", cfg, eval_subset)
+    assert ok is False and "fingerprint mismatch" in reason.lower()
+
+    # 3. Mismatched config (torch_dtype)
+    bad_cfg_payload = dict(base_payload, dataset_fingerprint="fp_1", evaluation_config=dict(cfg, torch_dtype="bfloat16"))
+    atomic_write_json(ckpt_file, bad_cfg_payload)
+    ok, _, reason = validate_checkpoint_file(ckpt_file, "base", "boolq", 10, "fp_1", cfg, eval_subset)
+    assert ok is False and "config mismatch" in reason.lower()
+
+    # 4. Inconsistent completed_count vs len(predictions)
+    bad_cnt_payload = dict(base_payload, dataset_fingerprint="fp_1", completed_count=6)
+    atomic_write_json(ckpt_file, bad_cnt_payload)
+    ok, _, reason = validate_checkpoint_file(ckpt_file, "base", "boolq", 10, "fp_1", cfg, eval_subset)
+    assert ok is False and "count mismatch" in reason.lower()
+
+    # 5. Valid checkpoint passes
+    valid_payload = dict(base_payload, dataset_fingerprint="fp_1")
+    atomic_write_json(ckpt_file, valid_payload)
+    ok, data, reason = validate_checkpoint_file(ckpt_file, "base", "boolq", 10, "fp_1", cfg, eval_subset)
+    assert ok is True and data is not None and reason == "Valid"

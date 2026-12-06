@@ -13,7 +13,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 from tqdm import tqdm
@@ -36,6 +36,8 @@ TASK_MAX_NEW_TOKENS = {
     "arc_easy": 32,
     "ai2_arc": 32
 }
+
+DEFAULT_CHECKPOINT_INTERVAL = 50
 
 
 def atomic_write_text(target_path: Union[str, Path], content: str) -> None:
@@ -188,6 +190,111 @@ def validate_prediction_file(
     return True, data, "Valid"
 
 
+def validate_checkpoint_file(
+    ckpt_file: Path,
+    model_name: str,
+    task_name: str,
+    expected_total: int,
+    expected_fingerprint: str,
+    expected_eval_config: Dict[str, Any],
+    eval_subset: List[Dict[str, Any]],
+    progress_entry: Optional[Dict[str, Any]] = None
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """
+    Validates an example-level checkpoint JSON file before resuming from it.
+
+    Checks:
+      1. Valid JSON object with required checkpoint fields
+      2. Correct model_variant, task_name, and total_examples == expected_total
+      3. Strict dataset_fingerprint match (and progress_entry match if present)
+      4. Compatible model_metadata.is_mock and evaluation_config
+      5. Consistent completed_count, last_completed_index, and sequential example_ids
+    """
+    if not ckpt_file.exists():
+        return False, None, "Checkpoint file does not exist"
+
+    try:
+        with open(ckpt_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        return False, None, f"Corrupted or unreadable checkpoint JSON: {e}"
+
+    if not isinstance(data, dict):
+        return False, None, "Checkpoint JSON root is not an object"
+
+    required_keys = {
+        "model_variant",
+        "task_name",
+        "dataset_fingerprint",
+        "evaluation_config",
+        "model_metadata",
+        "total_examples",
+        "completed_count",
+        "last_completed_index",
+        "predictions"
+    }
+    missing = required_keys - set(data.keys())
+    if missing:
+        return False, None, f"Checkpoint missing required keys: {sorted(missing)}"
+
+    if data.get("model_variant") != model_name:
+        return False, None, f"Checkpoint model_variant mismatch: expected '{model_name}', got '{data.get('model_variant')}'"
+
+    if data.get("task_name") != task_name:
+        return False, None, f"Checkpoint task_name mismatch: expected '{task_name}', got '{data.get('task_name')}'"
+
+    if data.get("total_examples") != expected_total:
+        return False, None, f"Checkpoint total_examples mismatch: expected {expected_total}, got {data.get('total_examples')}"
+
+    if data.get("dataset_fingerprint") != expected_fingerprint:
+        return False, None, f"Checkpoint dataset_fingerprint mismatch: expected '{expected_fingerprint}', got '{data.get('dataset_fingerprint')}'"
+
+    if progress_entry is not None:
+        prog_fp = progress_entry.get("dataset_fingerprint")
+        if prog_fp is not None and prog_fp != expected_fingerprint:
+            return False, None, f"Progress manifest fingerprint mismatch: expected '{expected_fingerprint}', got '{prog_fp}'"
+
+    model_meta = data.get("model_metadata", {})
+    if not isinstance(model_meta, dict):
+        return False, None, "Invalid checkpoint model_metadata type"
+    file_is_mock = bool(model_meta.get("is_mock", False))
+    expected_is_mock = bool(expected_eval_config.get("prefer_mock", False))
+    if file_is_mock != expected_is_mock:
+        return False, None, f"Checkpoint mock mode mismatch: expected is_mock={expected_is_mock}, got {file_is_mock}"
+
+    recorded_cfg = data.get("evaluation_config")
+    if not isinstance(recorded_cfg, dict):
+        return False, None, "Invalid checkpoint evaluation_config"
+    for key in ("base_model", "torch_dtype", "mode", "limit", "do_sample", "temperature"):
+        if recorded_cfg.get(key) != expected_eval_config.get(key):
+            return False, None, f"Checkpoint config mismatch on '{key}': expected {expected_eval_config.get(key)!r}, got {recorded_cfg.get(key)!r}"
+    rec_tokens = recorded_cfg.get("max_new_tokens")
+    if not isinstance(rec_tokens, dict) or rec_tokens.get(task_name) != TASK_MAX_NEW_TOKENS.get(task_name):
+        return False, None, f"Checkpoint max_new_tokens mismatch for '{task_name}'"
+
+    predictions = data.get("predictions")
+    if not isinstance(predictions, list):
+        return False, None, "Checkpoint 'predictions' is not a list"
+
+    completed_count = data.get("completed_count")
+    last_idx = data.get("last_completed_index")
+    if not isinstance(completed_count, int) or completed_count <= 0 or completed_count >= expected_total:
+        return False, None, f"Invalid checkpoint completed_count: {completed_count} (expected 1..{expected_total - 1})"
+    if len(predictions) != completed_count:
+        return False, None, f"Checkpoint prediction count mismatch: len(predictions)={len(predictions)} != completed_count={completed_count}"
+    if last_idx != completed_count - 1:
+        return False, None, f"Checkpoint last_completed_index mismatch: {last_idx} != {completed_count - 1}"
+
+    for idx, item in enumerate(predictions):
+        if not isinstance(item, dict) or "example_id" not in item or "is_correct" not in item:
+            return False, None, f"Invalid prediction record in checkpoint at index {idx}"
+        expected_id = str(eval_subset[idx].get("id", f"{task_name}_{idx}"))
+        if item.get("example_id") != expected_id:
+            return False, None, f"Checkpoint example_id mismatch at index {idx}: expected '{expected_id}', got '{item.get('example_id')}'"
+
+    return True, data, "Valid"
+
+
 def generate_greedy(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -324,21 +431,28 @@ class ModelEvaluator:
         task_name: str,
         examples: List[Dict[str, Any]],
         max_samples: Optional[int] = None,
-        batch_size: int = 1
+        batch_size: int = 1,
+        initial_predictions: Optional[List[Dict[str, Any]]] = None,
+        checkpoint_callback: Optional[Callable[[List[Dict[str, Any]], int, int], None]] = None,
+        checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL
     ) -> Dict[str, Any]:
         """
         Evaluates the model on a task evaluation split.
+        Supports resuming from initial_predictions and invoking checkpoint_callback
+        after every checkpoint_interval completed examples.
         Returns aggregate metrics and per-example prediction records.
         """
         eval_subset = examples[:max_samples] if max_samples is not None else examples
         max_new_tokens = TASK_MAX_NEW_TOKENS.get(task_name.lower(), 32)
 
-        predictions_log: List[Dict[str, Any]] = []
-        correct_count = 0
-        extracted_count = 0
+        predictions_log: List[Dict[str, Any]] = list(initial_predictions) if initial_predictions else []
+        start_idx = len(predictions_log)
+        correct_count = sum(1 for p in predictions_log if p.get("is_correct"))
+        extracted_count = sum(1 for p in predictions_log if p.get("is_extracted"))
         start_time = time.time()
 
-        for idx, ex in enumerate(eval_subset):
+        for idx in range(start_idx, len(eval_subset)):
+            ex = eval_subset[idx]
             ex_id = str(ex.get("id", f"{task_name}_{idx}"))
             prompt, target_text, raw_eval_target = extract_prompt_and_target(ex, task_name)
 
@@ -388,6 +502,15 @@ class ModelEvaluator:
                 "is_extracted": is_extracted,
                 "is_correct": bool(is_correct)
             })
+
+            completed_count = idx + 1
+            if (
+                checkpoint_callback is not None
+                and checkpoint_interval > 0
+                and (completed_count % checkpoint_interval == 0)
+                and completed_count < len(eval_subset)
+            ):
+                checkpoint_callback(predictions_log, completed_count, len(eval_subset))
 
         runtime = time.time() - start_time
         total_eval = len(eval_subset)
@@ -441,17 +564,26 @@ def _record_progress_entry(
     dataset_fingerprint: str,
     base_model_name: str,
     base_model_revision: str,
-    eval_config: Dict[str, Any]
+    eval_config: Dict[str, Any],
+    status: str = "completed",
+    total_examples: Optional[int] = None,
+    last_completed_index: Optional[int] = None
 ) -> None:
-    """Updates progress.json atomically after a completed or validated model-task evaluation."""
+    """Updates progress.json atomically after a checkpoint or completed model-task evaluation."""
     key = f"{model_name}__{task_name}"
+    total_ex = total_examples if total_examples is not None else prediction_count
+    last_idx = last_completed_index if last_completed_index is not None else (prediction_count - 1)
+    now_iso = datetime.now(timezone.utc).isoformat()
     progress_data["base_model"] = base_model_name
     progress_data["evaluation_config"] = eval_config
-    progress_data.setdefault("tasks", {})[key] = {
+    entry = {
         "model_variant": model_name,
         "task_name": task_name,
-        "status": "completed",
+        "status": status,
         "prediction_count": prediction_count,
+        "completed_examples": prediction_count,
+        "total_examples": total_ex,
+        "last_completed_index": last_idx,
         "accuracy": accuracy,
         "extraction_rate": extraction_rate,
         "runtime_seconds": runtime_seconds,
@@ -459,8 +591,11 @@ def _record_progress_entry(
         "base_model": base_model_name,
         "base_model_revision": base_model_revision,
         "evaluation_config": eval_config,
-        "completed_at": datetime.now(timezone.utc).isoformat()
+        "updated_at": now_iso
     }
+    if status == "completed":
+        entry["completed_at"] = now_iso
+    progress_data.setdefault("tasks", {})[key] = entry
     atomic_write_json(progress_file, progress_data)
 
 
@@ -478,16 +613,20 @@ def run_cross_task_evaluation(
     require_real_huggingface_data: bool = True,
     limit: Optional[int] = None,
     resume: bool = False,
-    base_model_revision: str = "main"
+    base_model_revision: str = "main",
+    checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL
 ) -> Dict[str, Any]:
     """
     Executes cross-task evaluation of every model variant across every benchmark task.
-    Supports task-level resume (--resume), atomic artifact writes, and progress tracking.
+    Supports task-level and example-level resume (--resume), atomic artifact writes,
+    and progress tracking.
     Saves predictions, evaluation matrix JSON, Markdown summary table, and reproducibility manifest.
     """
     out_path = Path(output_dir)
     pred_path = out_path / "predictions"
+    ckpt_dir = out_path / "checkpoints"
     pred_path.mkdir(parents=True, exist_ok=True)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
     progress_file = out_path / "progress.json"
 
     eval_config = build_evaluation_config(
@@ -555,13 +694,15 @@ def run_cross_task_evaluation(
         print(f"EVALUATING MODEL VARIANT: {model_name.upper()}")
         print("-" * 70)
 
-        # First check which tasks can be skipped if resume=True
+        # First check which tasks can be skipped or resumed from example-level checkpoint
         tasks_to_run: List[str] = []
+        resumed_checkpoints: Dict[str, List[Dict[str, Any]]] = {}
         for task_name in tasks:
             task_examples = eval_datasets[task_name]
             expected_count = min(len(task_examples), limit) if limit is not None else len(task_examples)
             expected_fp = task_metadata[task_name]["content_fingerprint"]
             pred_file = pred_path / f"{model_name}_{task_name}_predictions.json"
+            ckpt_file = ckpt_dir / f"{model_name}_{task_name}_checkpoint.json"
             prog_entry = progress_data.get("tasks", {}).get(f"{model_name}__{task_name}")
 
             if resume:
@@ -597,7 +738,7 @@ def run_cross_task_evaluation(
                         f"  --> [RESUME SKIP] [{task_name.upper()}]: Valid existing predictions "
                         f"({m_info['correct']}/{m_info['total']}, Acc: {acc:.4f})"
                     )
-                    if prog_entry is None:
+                    if prog_entry is None or prog_entry.get("status") != "completed":
                         _record_progress_entry(
                             progress_data=progress_data,
                             progress_file=progress_file,
@@ -610,11 +751,37 @@ def run_cross_task_evaluation(
                             dataset_fingerprint=expected_fp,
                             base_model_name=base_model_name,
                             base_model_revision=base_model_revision,
-                            eval_config=eval_config
+                            eval_config=eval_config,
+                            status="completed",
+                            total_examples=int(m_info["total"]),
+                            last_completed_index=int(m_info["total"]) - 1
                         )
                     continue
+
+                # Check for valid example-level checkpoint
+                eval_subset = task_examples[:expected_count]
+                ckpt_ok, ckpt_data, ckpt_reason = validate_checkpoint_file(
+                    ckpt_file=ckpt_file,
+                    model_name=model_name,
+                    task_name=task_name,
+                    expected_total=expected_count,
+                    expected_fingerprint=expected_fp,
+                    expected_eval_config=eval_config,
+                    eval_subset=eval_subset,
+                    progress_entry=prog_entry
+                )
+                if ckpt_ok and ckpt_data is not None:
+                    resumed_preds = ckpt_data["predictions"]
+                    resumed_checkpoints[task_name] = resumed_preds
+                    print(
+                        f"  --> [RESUME CHECKPOINT] [{task_name.upper()}]: Resuming from "
+                        f"{len(resumed_preds)}/{expected_count} completed examples"
+                    )
                 else:
-                    print(f"  --> [RESUME RE-RUN] [{task_name.upper()}]: {reason}")
+                    if ckpt_file.exists():
+                        print(f"  --> [RESUME CHECKPOINT INVALID] [{task_name.upper()}]: {ckpt_reason}. Restarting from example 0.")
+                    else:
+                        print(f"  --> [RESUME RE-RUN] [{task_name.upper()}]: {reason}")
 
             tasks_to_run.append(task_name)
 
@@ -638,12 +805,59 @@ def run_cross_task_evaluation(
                 task_examples = eval_datasets[task_name]
                 expected_count = min(len(task_examples), limit) if limit is not None else len(task_examples)
                 expected_fp = task_metadata[task_name]["content_fingerprint"]
-                print(f"  --> Running on [{task_name.upper()}] ({expected_count} examples)...")
+                ckpt_file = ckpt_dir / f"{model_name}_{task_name}_checkpoint.json"
+                initial_preds = resumed_checkpoints.get(task_name)
+                if initial_preds:
+                    print(f"  --> Resuming [{task_name.upper()}] from example {len(initial_preds)}/{expected_count}...")
+                else:
+                    print(f"  --> Running on [{task_name.upper()}] ({expected_count} examples)...")
+
+                task_start_ts = time.time()
+
+                def _on_checkpoint(preds_snapshot: List[Dict[str, Any]], completed_cnt: int, total_cnt: int) -> None:
+                    correct_so_far = sum(1 for p in preds_snapshot if p.get("is_correct"))
+                    extracted_so_far = sum(1 for p in preds_snapshot if p.get("is_extracted"))
+                    acc_so_far = round(correct_so_far / completed_cnt, 4) if completed_cnt > 0 else 0.0
+                    ext_so_far = round(extracted_so_far / completed_cnt, 4) if completed_cnt > 0 else 0.0
+                    elapsed = round(time.time() - task_start_ts, 2)
+                    ckpt_payload = {
+                        "model_variant": model_name,
+                        "task_name": task_name,
+                        "dataset_fingerprint": expected_fp,
+                        "evaluation_config": eval_config,
+                        "model_metadata": model_meta,
+                        "total_examples": total_cnt,
+                        "completed_count": completed_cnt,
+                        "last_completed_index": completed_cnt - 1,
+                        "predictions": preds_snapshot
+                    }
+                    atomic_write_json(ckpt_file, ckpt_payload)
+                    _record_progress_entry(
+                        progress_data=progress_data,
+                        progress_file=progress_file,
+                        model_name=model_name,
+                        task_name=task_name,
+                        prediction_count=completed_cnt,
+                        accuracy=acc_so_far,
+                        extraction_rate=ext_so_far,
+                        runtime_seconds=elapsed,
+                        dataset_fingerprint=expected_fp,
+                        base_model_name=base_model_name,
+                        base_model_revision=base_model_revision,
+                        eval_config=eval_config,
+                        status="in_progress",
+                        total_examples=total_cnt,
+                        last_completed_index=completed_cnt - 1
+                    )
+                    print(f"      [CHECKPOINT] Saved {completed_cnt}/{total_cnt} examples for {model_name}/{task_name}")
 
                 res = evaluator.evaluate_task(
                     task_name=task_name,
                     examples=task_examples,
-                    max_samples=limit
+                    max_samples=limit,
+                    initial_predictions=initial_preds,
+                    checkpoint_callback=_on_checkpoint,
+                    checkpoint_interval=checkpoint_interval
                 )
 
                 acc = res["accuracy"]
@@ -689,8 +903,18 @@ def run_cross_task_evaluation(
                     dataset_fingerprint=expected_fp,
                     base_model_name=base_model_name,
                     base_model_revision=base_model_revision,
-                    eval_config=eval_config
+                    eval_config=eval_config,
+                    status="completed",
+                    total_examples=res["total_examples"],
+                    last_completed_index=res["total_examples"] - 1
                 )
+
+                # Remove completed task's temporary checkpoint file
+                if ckpt_file.exists():
+                    try:
+                        ckpt_file.unlink()
+                    except OSError:
+                        pass
         finally:
             # Memory cleanup between model variants
             del evaluator

@@ -13,8 +13,10 @@ from src.evaluation.evaluator import (
     run_cross_task_evaluation,
     load_evaluation_model,
     validate_prediction_file,
+    validate_checkpoint_file,
     atomic_write_json,
-    atomic_write_text
+    atomic_write_text,
+    DEFAULT_CHECKPOINT_INTERVAL
 )
 
 __all__ = [
@@ -28,6 +30,8 @@ __all__ = [
     "run_cross_task_evaluation",
     "load_evaluation_model",
     "validate_prediction_file",
+    "validate_checkpoint_file",
     "atomic_write_json",
-    "atomic_write_text"
+    "atomic_write_text",
+    "DEFAULT_CHECKPOINT_INTERVAL"
 ]
