@@ -51,8 +51,8 @@ def extract_boolq_prediction(text: str) -> Optional[str]:
         val = phrase_match.group(1).lower()
         return "yes" if val in ["yes", "true"] else "no"
 
-    # Pattern 2: Leading token
-    lead_match = re.match(r"^(yes|no|true|false)\b", cleaned, re.IGNORECASE)
+    # Pattern 2: Leading token (including concatenated turn boundary like 'yesHuman:')
+    lead_match = re.match(r"^(yes|no|true|false)(?:\b|(?=human\b))", cleaned, re.IGNORECASE)
     if lead_match:
         val = lead_match.group(1).lower()
         return "yes" if val in ["yes", "true"] else "no"
@@ -126,11 +126,15 @@ def extract_arc_prediction(text: str) -> Optional[str]:
         lbl = phrase_match.group(1).upper()
         return label_map.get(lbl, lbl)
 
-    # Pattern 2: Leading letter at start of response
+    # Pattern 2: Leading letter at start of response (including concatenated 'AHuman:' / 'BHuman ' turn boundaries)
     lead_match = re.match(r"^\s*([A-D1-4])(?:\b|\.|\:|\))", text, re.IGNORECASE)
     if lead_match:
         lbl = lead_match.group(1).upper()
         return label_map.get(lbl, lbl)
+
+    human_turn_match = re.match(r"^\s*([A-D])(?=Human\b)", text)
+    if human_turn_match:
+        return human_turn_match.group(1).upper()
 
     # Pattern 3: First isolated letter A-D
     isolated_letters = re.findall(r"\b([A-D])\b", text)

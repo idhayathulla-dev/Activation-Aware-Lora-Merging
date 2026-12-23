@@ -669,3 +669,40 @@ def test_validate_checkpoint_file_rejects_invalid_checkpoints(tmp_path):
     atomic_write_json(ckpt_file, valid_payload)
     ok, data, reason = validate_checkpoint_file(ckpt_file, "base", "boolq", 10, "fp_1", cfg, eval_subset)
     assert ok is True and data is not None and reason == "Valid"
+
+
+# ==============================================================================
+# 7. Stage G Conservative Extraction & Edge-Case Tests
+# ==============================================================================
+
+def test_arc_extraction_handles_human_turn_concatenation_conservatively():
+    """Verify AHuman:/BHuman: turn concatenations are extracted without guessing other words."""
+    # Valid concatenated turn boundaries
+    assert extract_arc_prediction("AHuman: The following is a question.") == "A"
+    assert extract_arc_prediction("BHuman: Some context.") == "B"
+    assert extract_arc_prediction("CHuman beings have been using...") == "C"
+    assert extract_arc_prediction("DHuman resources management...") == "D"
+    assert extract_arc_prediction("  BHuman: leading whitespace") == "B"
+
+    # Must NOT match normal English words or invalid choices
+    assert extract_arc_prediction("AHumanities students are more likely...") is None
+    assert extract_arc_prediction("EHuman: invalid choice letter") is None
+    assert extract_arc_prediction("Human: no leading choice") is None
+    assert extract_arc_prediction("E") is None
+    assert extract_arc_prediction("We refer to Wikipedia articles...") is None
+    assert extract_arc_prediction("12345") is None
+    assert extract_arc_prediction("   ") is None
+    assert extract_arc_prediction(None) is None
+
+
+def test_boolq_extraction_handles_human_turn_concatenation_and_invalid():
+    """Verify yesHuman:/noHuman: turn concatenations are extracted and invalid/ambiguous remain None."""
+    assert extract_boolq_prediction("yesHuman: What did the mayor do?") == "yes"
+    assert extract_boolq_prediction("noHuman: What does the study show?") == "no"
+    assert extract_boolq_prediction("yesHuman beings have been...") == "yes"
+
+    # Invalid / ambiguous
+    assert extract_boolq_prediction("Let's analyze the problem step by step.") is None
+    assert extract_boolq_prediction("It depends on the context.") is None
+    assert extract_boolq_prediction("   ") is None
+    assert extract_boolq_prediction(None) is None
